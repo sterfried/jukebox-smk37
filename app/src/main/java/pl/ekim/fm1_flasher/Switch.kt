@@ -196,6 +196,8 @@ class Instrument(private val ctx: Context) {
         val firmware = plan.firmware
         val expected = firmware.identity.toString()
         val productMatches: (FirmwareIdentity) -> Boolean = { it.matchesProduct(expected) }
+        // The flash read in download mode tells the board even when the running firmware names another.
+        Board.requireMatch(Board.ofDevice(before, info.flashId), Board.ofFirmware(firmware.identity))
         check(usb.deviceList.values.size == 1) { "Connect only the FM-1 while installing this package." }
         Transfer.stage(when {
             plan.needsMidi -> TransferStep.MIDI
@@ -333,7 +335,12 @@ class Instrument(private val ctx: Context) {
         }
         if (device.deviceId == verifiedLoaderId) {
             val session = openSession(device)
-            try { session.verifyLoader(); return session } catch (e: Exception) { session.close(); throw e }
+            try { session.verifyLoader(); return session } catch (e: Exception) {
+                session.close()
+                // The loader started earlier no longer answers (its session was closed): only a replug helps.
+                verifiedLoaderId = null
+                throw java.io.IOException("This device’s download-mode session has ended. Unplug it, then plug it back in download mode.", e)
+            }
         }
         val loader = ctx.assets.open("mflr-loader-a.bin").use { it.readBytes() }
         return connectAfterMidiReboot(
@@ -355,7 +362,7 @@ class Instrument(private val ctx: Context) {
                     PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
             usb.requestPermission(device, pending)
-            waitFor(45000, "USB access was not granted. Reconnect the FM-1 and allow access.") {
+            waitFor(45000, "USB access was not granted. Reconnect the device and allow access.") {
                 check(bootDevices().singleOrNull()?.deviceId == device.deviceId) {
                     "Device disconnected"
                 }
@@ -392,6 +399,8 @@ internal object BootloaderOffer {
 
     fun eligible(image: ByteArray, id: Long): Boolean {
         if (ChipDetector.classify(id) == FlashChip.UNKNOWN) return false
+        // Never the FM-1's m-bootloader on SMK-37 hardware, whatever firmware it runs.
+        if (Smk37.isSmk37Hardware(image)) return false
         return runCatching {
             FlashLayout.checkBoot(image)
             val boot = FlashLayout.storedBoot(image)

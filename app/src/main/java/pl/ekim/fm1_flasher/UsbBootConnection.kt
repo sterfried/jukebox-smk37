@@ -60,6 +60,8 @@ class UsbBootConnection internal constructor(private val transport: ScsiTranspor
     RecordFlash, Closeable {
     private val protocol = Fm1Protocol(transport)
     private var writePlan: FlashWritePlan? = null
+    /** An SMK-37 plan (Smk37Writer): never at the same time as an FM-1 one. */
+    private var smkPlan: Smk37WritePlan? = null
     override var diagnostics: DeviceDiagnostics? = null
         private set
 
@@ -110,10 +112,13 @@ class UsbBootConnection internal constructor(private val transport: ScsiTranspor
             String(identity, 0, 4) == "MFLR" &&
                 java.nio.ByteBuffer.wrap(identity, 8, 4).int == LOADER_ADDRESS
         ) {
-            "Unexpected RAM loader. Reconnect the FM-1 in normal mode."
+            "Unexpected RAM loader. Reconnect the device in normal mode."
         }
         val flash = protocol.probeLoader() // JEDEC, NOR type/capacity, then a full 256-byte sample.
-        require(ChipDetector.classify(flash.id) != FlashChip.UNKNOWN) { "Unrecognized flash chip" }
+        // The SMK-37's part is let through for reading only: FlashWritePlan accepts FM-1 parts alone.
+        require(ChipDetector.classify(flash.id) != FlashChip.UNKNOWN || Smk37.isSmk37Chip(flash.id)) {
+            "Unrecognized flash chip ${FlashLayout.hex(flash.id)}"
+        }
         val key = protocol.response(0xFC09, be(0xAC6900, 4))
         val chipKey =
             Protocol.uint(ChipDetector.scramble(byteArrayOf(key[5], key[4])), 0, 2).toInt()
@@ -146,10 +151,20 @@ class UsbBootConnection internal constructor(private val transport: ScsiTranspor
 
     override fun authorize(plan: FlashWritePlan) {
         require(plan.diagnostics == diagnostics) { "The flash write plan belongs to a different USB session." }
+        check(smkPlan == null) { "An SMK-37 write plan is authorized." }
         writePlan = plan
     }
 
+    internal fun authorizeSmk37(plan: Smk37WritePlan?) {
+        if (plan != null) {
+            require(plan.diagnostics == diagnostics) { "The write plan belongs to a different USB session." }
+            check(writePlan == null) { "An FM-1 write plan is authorized." }
+        }
+        smkPlan = plan
+    }
+
     override fun eraseSector(address: Int) {
+        smkPlan?.let { it.checkSector(address); protocol.eraseSector(address.toLong()); return }
         val plan = checkNotNull(writePlan) { "No flash write plan was authorized." }
         plan.checkSector(address)
         if (plan.operation == FlashOperation.MBOOT) protocol.eraseBootSector(address.toLong())
@@ -157,9 +172,18 @@ class UsbBootConnection internal constructor(private val transport: ScsiTranspor
     }
 
     override fun programSector(address: Int, data: ByteArray) {
+        require(data.size == Recovery.SECTOR_SIZE) { "A flash sector must be 4 KiB." }
+        smkPlan?.let { smk ->
+            smk.checkSector(address)
+            require(data.contentEquals(smk.sector(address))) { "Data differs from the authorized plan." }
+            for (i in data.indices step 256) {
+                val page = data.copyOfRange(i, i + 256)
+                if (page.any { it != 0xff.toByte() }) protocol.writeFlash((address + i).toLong(), page)
+            }
+            return
+        }
         val plan = checkNotNull(writePlan) { "No flash write plan was authorized." }
         plan.checkSector(address)
-        require(data.size == Recovery.SECTOR_SIZE) { "A flash sector must be 4 KiB." }
         for (i in data.indices step 256) {
             val page = data.copyOfRange(i, i + 256)
             if (page.all { it == 0xff.toByte() }) continue

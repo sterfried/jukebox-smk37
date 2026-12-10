@@ -406,7 +406,13 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
     }
 
     fun pickedPackage(file: DocumentFile, chip: String): Release {
-        val pkg = FirmwarePackage.inspect(shelf.bytes(file))
+        val bytes = shelf.bytes(file)
+        val pkg = runCatching { FirmwarePackage.inspect(bytes) }.getOrElse { e ->
+            // Profiles are FM-1s: say so plainly when the file is SMK-37 firmware.
+            val other = runCatching { FirmwarePackage.inspectSmk37(bytes).identity }.getOrNull() ?: throw e
+            Board.requireMatch(Board.FM1, Board.ofFirmware(other))
+            throw e
+        }
         val known = if (pkg.sha256 == FlashWritePlan.STOCK_V15)
             Release("M-VAVE stock", "015", pkg.sha256, pkg.identity.toString(), "any")
         else identityTitles[pkg.identity.toString()].orEmpty().lastOrNull { it.hash == pkg.sha256 }

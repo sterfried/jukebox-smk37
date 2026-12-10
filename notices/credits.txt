@@ -28,3 +28,13 @@ and MIDI protocol. The APK stores only release identifiers, snapshot commits and
 checksums. The verified factory banks are fetched from the author's archived
 website snapshots, and the separate 909 resource is fetched from its tagged
 release. Source and sample credits: https://github.com/charlesvestal/fm1-loom.
+
+SMK-37 support (M-VAVE SMK-37 Pro / Elite, MKE-P37) follows facts published by:
+- m-bootloader's specification (Julius Vitkauskas, MIT): the SMK-37's fixed flash areas, its calibration
+  record and m-bootloader's calibration copy, and download mode from SEQ REC.
+  https://github.com/jvitkauskas/m-bootloader/blob/main/docs/SPEC.md
+- fm1-base / felucca-bsp's SMK-37 board map (Kerem Kilic, MPL-2.0): flash windows and part IDs (addresses only, no code).
+- fm1-emu (Joakim Eriksson): its SMK-37 model was used to test reads, installs and restores off-device.
+SMK-37 firmware lists: mutant.cloud (konsumer/mutantcloud, MIT) — https://mutant.cloud — and genkigenki's
+SMK-37 install page — https://genkigenki.github.io/smk37/. Packages are downloaded from their makers'
+releases, checked against the lists' SHA-256, and belong to their makers.

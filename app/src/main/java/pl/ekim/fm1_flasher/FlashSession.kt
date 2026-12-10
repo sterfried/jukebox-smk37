@@ -27,11 +27,18 @@ internal class FlashSession(
     }
 
     fun flash(image: FirmwarePackage, initial: MidiConnection, expectedCurrent: FirmwareIdentity): FirmwareIdentity {
+        Board.requireMatch(Board.ofDevice(null, null, expectedCurrent), Board.ofFirmware(image.identity))
+        // SMK-37 boards are not installed to: their firmware and their updater stay untouched.
+        check(image.identity.model == "FM-1" && !Smk37Models.isSmk37(expectedCurrent)) {
+            "Only FM-1 firmware is installed over MIDI (SMK-37s are written in download mode)."
+        }
         var link = initial
         val started = now()
         sessionDeadline = started + MAX_SESSION_MS
         try {
             val current = identify(link)
+            Board.requireMatch(Board.ofDevice(null, null, current), Board.ofFirmware(image.identity))
+            check(!Smk37Models.isSmk37(current)) { "The connected device is an SMK-37: SMK-37s are written in download mode." }
             check(current.matchesProduct(expectedCurrent.toString()) && current.baseModel == image.identity.model) {
                 failed(msg("flash_identity_changed"))
             }

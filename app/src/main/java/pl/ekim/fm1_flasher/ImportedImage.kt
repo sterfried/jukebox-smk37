@@ -4,6 +4,7 @@ import com.workeffortwaste.protocol.FlashAppIdentity
 
 fun validateImportedImage(bytes: ByteArray, key: Int) {
     require(bytes.size == FlashLayout.SIZE) { "Select a full 1 MiB FM-1 flash backup." }
+    if (Board.ofImage(bytes, key) == Board.SMK37) Board.requireMatch(Board.FM1, Board.SMK37, "flash image")
     val layout = FlashLayout.analyze(bytes, key)
     require(layout.fm1Evidence && layout.layoutValid && layout.appValid) {
         "This file does not contain a valid FM-1 flash image."

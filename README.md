@@ -36,6 +36,16 @@ On your first switch, jukebox saves the existing setup under the detected firmwa
 
 See the [jukebox manual](docs/manual.md) for backups, firmware browsing, and troubleshooting.
 
+## SMK-37
+
+jukebox also works with the **M-VAVE SMK-37** (Pro, Elite and MKE-P37), which has the FM-1's chip. It reaches an SMK-37 in download mode: with m-bootloader installed, hold **SEQ REC** while switching it on.
+
+- **Read and keep.** Every read is checked twice and saved with a report in `smk37/`.
+- **Records.** Pair the keyboard with a profile, keep setups as records, and switch between them. The current setup is always saved before a switch.
+- **Install.** Download SMK-37 firmware from the mutant.cloud and genkigenki lists. Packages are checked against the lists' SHA-256 before they're saved in `smk37/firmware/`.
+- **Never touched.** The boot area (m-bootloader, so SEQ REC always works), the key calibration, pairings, factory sounds, m-bootloader's calibration copy and the Bluetooth address. Every write is read back and compared byte for byte.
+- **The right board.** SMK-37 firmware only goes on an SMK-37, FM-1 firmware only on an FM-1. jukebox recognizes SMK-37 hardware even when it runs FM-1 firmware or carries the FM-1's flash part.
+
 ## Build from Source
 
 Use JDK 17, Android SDK Platform 35, and Android SDK Build Tools 35.0.0.
@@ -45,6 +55,8 @@ Use JDK 17, Android SDK Platform 35, and Android SDK Build Tools 35.0.0.
 ```
 
 For the optional firmware fixture tests, run `python3 tools/test-fixtures.py fixtures` and set `JUKEBOX_FIXTURES` to that directory. The script fetches the published fixtures and checks their SHA-256 digests.
+
+The SMK-37 tests use flash images and packages from outside the repository, and are skipped without them: `JUKEBOX_SMK37_DUMPS` (SMK-37 flash images, such as fm1-emu's after installing an Elite package, with `fm1/h1-fm1.bin` and `.fwsc` for the FM-1 side), `JUKEBOX_SMK37_PACKAGES` (SMK-37 `.fwsc` packages), `JUKEBOX_SMK37_ELITE` (the Elite packages the lists name) and `JUKEBOX_SMK37_CATALOG` (saved copies of the two lists).
 
 ## Credits
 

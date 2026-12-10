@@ -12,8 +12,9 @@ data class FirmwareIdentity(val model: String, val version: String) {
 
     // Some packages and older captures store only the three-digit MIDI family.
     fun matchesProduct(product: String?): Boolean {
-        if (model != "FM-1" || product == null || !product.startsWith("FM-1_")) return false
-        val stored = product.removePrefix("FM-1_")
+        // (FM-1 products as before; an SMK-37's model holds a space: `SMK-37 Elite_702`)
+        if (product == null || !product.startsWith("${model}_")) return false
+        val stored = product.removePrefix("${model}_")
         if (!stored.matches(Regex("[0-9]{1,16}"))) return false
         return stored == version || (stored.length == 3 && version.startsWith(stored))
     }
@@ -102,7 +103,8 @@ object Protocol {
     fun identity(packet: ByteArray): FirmwareIdentity? {
         val payload = payload(packet, 0x11)?.takeIf { it.size == 27 } ?: return null
         val plain = payload.latin1().trimEnd('\u0000')
-        val match = Regex("([A-Za-z0-9-]+)_([0-9]{1,16})").matchEntire(plain)
+        // One space at most inside the model: the SMK-37's `SMK-37 Elite_702` (FM-1 names have none).
+        val match = Regex("([A-Za-z0-9-]+(?: [A-Za-z0-9-]+)?)_([0-9]{1,16})").matchEntire(plain)
         if (match != null) return FirmwareIdentity(match.groupValues[1], match.groupValues[2])
         // Older stock firmware includes a second identity field with ASCII '0' subtracted.
         val separator = payload.indexOf('_'.code.toByte())

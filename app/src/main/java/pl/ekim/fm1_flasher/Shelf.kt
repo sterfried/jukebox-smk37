@@ -51,7 +51,8 @@ internal fun suggestRecordName(
 internal fun titleWithoutVersion(title: String) =
     title.replace(Regex("""(?i)\s+v?\d+(?:[._-]\d+)+(?:[-+][\w.-]+)?$"""), "").trim()
 
-data class Profile(val dir: DocumentFile, val chip: String)
+/** [board]: "fm1", or "smk37" for an SMK-37 profile (device.json's "board"; absent on FM-1 profiles). */
+data class Profile(val dir: DocumentFile, val chip: String, val board: String = "fm1")
 
 data class Record(val dir: DocumentFile, val id: String)
 
@@ -155,16 +156,15 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             .listFiles()
             .filter { it.isDirectory && !stagedDuplicate.matches(it.name.orEmpty()) }
             .map { dir ->
-                Profile(
-                    dir,
-                    profileMetadata(dir)?.let { json(it).optString("chip", "unknown") } ?: "unknown",
-                )
+                val meta = profileMetadata(dir)?.let { json(it) }
+                Profile(dir, meta?.optString("chip", "unknown") ?: "unknown", meta?.optString("board", "fm1") ?: "fm1")
             }
             .sortedWith(compareByDescending<Profile> { usage.getLong(it.dir.uri.toString(), 0) }
                 .thenBy { it.dir.name?.lowercase() })
 
-    fun profile(name: String, chip: String, icon: String? = null): Profile {
-        require(chip in listOf("old", "new"))
+    fun profile(name: String, chip: String, icon: String? = null, board: String = "fm1"): Profile {
+        require(board in listOf("fm1", "smk37"))
+        require(chip in listOf("old", "new") || board == "smk37" && chip == "smk37")
         val label = validName(name)
         val existing = devices.findFile(label)
         require(
@@ -173,8 +173,10 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             "Device name already exists"
         }
         val dir = folder(devices, label)
-        metadata(dir, "device.json", JSONObject().put("chip", chip).put("device icon", icon))
-        return Profile(dir, chip)
+        val meta = JSONObject().put("chip", chip).put("device icon", icon)
+        if (board != "fm1") meta.put("board", board)
+        metadata(dir, "device.json", meta)
+        return Profile(dir, chip, board)
     }
 
     // Recover an interrupted metadata replacement. The old copy is removed only after promotion.
@@ -257,7 +259,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     fun editProfile(p: Profile, name: String, chip: String, icon: String? = null): Profile {
         checkDevice(p)
         val label = validName(name)
-        require(chip in listOf("old","new"))
+        require(chip in listOf("old","new") || p.board == "smk37" && chip == "smk37")
         val previousUri = p.dir.uri.toString()
         val previousName = requireNotNull(p.dir.name)
         if (label != previousName) {
@@ -276,7 +278,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             if (previousUri != nextUri) {
                 usage.edit().putLong(nextUri, usage.getLong(previousUri, 0)).remove(previousUri).apply()
             }
-            return Profile(p.dir,chip)
+            return Profile(p.dir,chip,p.board)
         } catch (e: Exception) {
             if (previousName != label) p.dir.renameTo(previousName)
             throw e
@@ -306,15 +308,20 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         return matches.singleOrNull()
     }
 
+    /** A profile's chip: the FM-1's "old" / "new", and on an SMK-37 its own part as "smk37". */
+    fun chipLabel(board: String, flashId: Long) =
+        if (board == "smk37" && Smk37.isSmk37Chip(flashId)) "smk37" else ChipDetector.classify(flashId).name.lowercase()
+
     fun bind(profile: Profile, info: DeviceDiagnostics) {
         val uid = requireNotNull(info.uid) { "The loader could not read the unit ID." }
-        check(profile.chip == ChipDetector.classify(info.flashId).name.lowercase()) {
+        check(profile.chip == chipLabel(profile.board, info.flashId)) {
             "The chip differs from the selected profile."
         }
+        val device = if (profile.board == "smk37") "SMK-37" else "FM-1"
         val known = profile.dir.findFile("unit.json")
         if (known != null)
             check(json(known).getString("unit id") == uid) {
-                "This FM-1 belongs to another profile."
+                "This $device belongs to another profile."
             }
         else {
             check(
@@ -322,7 +329,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
                     p.dir.findFile("unit.json")?.let { json(it).optString("unit id") } == uid
                 }
             ) {
-                "This FM-1 is already paired with another profile."
+                "This $device is already paired with another profile."
             }
             metadata(profile.dir, "unit.json", JSONObject().put("unit id", uid))
         }
@@ -439,6 +446,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     fun duplicateProfile(source: Profile, name: String, chip: String, icon: String): Profile {
         check(root.canWrite()) { "The library folder is no longer writable." }
         checkDevice(source)
+        require(source.board == "fm1") { "SMK-37 profiles can't be duplicated." }
         require(chip in listOf("old", "new"))
         val requested = validName(name)
         val names = devices.listFiles().mapNotNull { it.name }
@@ -500,6 +508,10 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     }
 
     fun copyToDevice(profile: Profile, record: Record): Record {
+        val from = requireNotNull(record.dir.parentFile) { "The record's device profile is missing." }
+        val board = profileMetadata(from)?.let { json(it).optString("board", "fm1") } ?: "fm1"
+        val device = if (board == "smk37") "SMK-37" else "FM-1"
+        require(board == profile.board) { "${record.dir.name} is an $device record: it can only go to another $device profile." }
         val original = requireNotNull(record.dir.name)
         val name = original.takeIf { profile.dir.findFile(it) == null } ?: duplicateName(profile, record)
         return duplicate(profile, record, name, portable = true)
@@ -640,6 +652,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         product: String,
         family: String,
         liveLabel: String? = null,
+        model: String = "FM-1",
     ): Save {
         require(image.size == FlashLayout.SIZE)
         val digest = platformSha256(image)
@@ -657,7 +670,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         }
         val j =
             JSONObject()
-                .put("model", "FM-1")
+                .put("model", model)
                 .put("firmware", product)
                 .put("firmware name", title)
                 .put("editorFirmwareLabel", liveLabel)

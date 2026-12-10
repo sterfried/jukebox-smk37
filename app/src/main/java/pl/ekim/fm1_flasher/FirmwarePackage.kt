@@ -15,7 +15,19 @@ private constructor(
     companion object {
         const val MAX_SIZE = 4 * 1024 * 1024
 
-        fun parse(raw: ByteArray, expectedHash: String, expectedProduct: String): FirmwarePackage {
+        private val fm1Product = Regex("FM-1_[0-9]{1,16}")
+
+        /**
+         * A package for the FM-1 ([accept] by default) or, given [Smk37Models.isProduct], an SMK-37 board's. Only
+         * the community packages' 20-block header is read: M-VAVE's stock SMK-37 packages have a longer one (and
+         * resource CRCs that do not check), so they fail here.
+         */
+        fun parse(
+            raw: ByteArray,
+            expectedHash: String,
+            expectedProduct: String,
+            accept: (String) -> Boolean = fm1Product::matches,
+        ): FirmwarePackage {
             require(raw.size in 960..MAX_SIZE) { invalid(msg("package_invalid_size")) }
             require(
                 expectedHash.matches(Regex("[0-9a-fA-F]{64}")) &&
@@ -24,7 +36,7 @@ private constructor(
                 invalid(msg("package_hash_mismatch"))
             }
             val product = productPrefix(raw)
-            require(product == expectedProduct && Regex("FM-1_[0-9]{1,16}").matches(product)) {
+            require(product == expectedProduct && accept(product)) {
                 invalid(msg("package_identity_invalid"))
             }
             val logical = ByteArray(raw.size - 20)
@@ -99,7 +111,7 @@ private constructor(
             }
             require(flashImage != null && updater != null) { invalid(msg("ufw_missing_images")) }
             return FirmwarePackage(
-                FirmwareIdentity("FM-1", product.substringAfter('_')),
+                FirmwareIdentity(product.substringBeforeLast('_'), product.substringAfterLast('_')),
                 logical,
                 expectedHash.lowercase(),
                 raw.size,
@@ -121,6 +133,13 @@ private constructor(
         }
 
         fun inspect(raw: ByteArray) = parse(raw, sha256(raw), productPrefix(raw))
+
+        /** A package for either board, to tell which (Board.ofFirmware); write paths still take FM-1 packages only. */
+        fun inspectAnyBoard(raw: ByteArray) =
+            parse(raw, sha256(raw), productPrefix(raw)) { fm1Product.matches(it) || Smk37Models.isProduct(it) }
+
+        /** An SMK-37 board's community package, for reading only: no write path takes a non-FM-1 package. */
+        fun inspectSmk37(raw: ByteArray) = parse(raw, sha256(raw), productPrefix(raw), Smk37Models::isProduct)
 
         fun sha256(bytes: ByteArray): String = platformSha256(bytes)
 

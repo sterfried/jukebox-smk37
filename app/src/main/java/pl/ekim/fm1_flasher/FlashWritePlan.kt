@@ -75,6 +75,27 @@ private constructor(
             ) {
                 "Unsupported hardware"
             }
+            // Firmware for one board never goes on the other (Board): checked before anything else is. An
+            // input whose board can't be told is refused by the checks below, with their own reasons.
+            val device = Board.ofDevice(before, info.flashId)
+            fun match(input: Board?, what: String) = input?.let { Board.requireMatch(device, it, what) }
+            when (operation) {
+                FlashOperation.MBOOT -> match(
+                    runCatching { FlashLayout.bootIdentity(input)?.first }.getOrNull()?.let {
+                        if (it == "smk37") Board.SMK37 else if (it == "fm1") Board.FM1 else null
+                    }, "m-bootloader")
+                FlashOperation.STOCK_BOOT, FlashOperation.FIRMWARE, FlashOperation.FRESH, FlashOperation.UPDATE ->
+                    match(runCatching { Board.ofFirmware(FirmwarePackage.inspectAnyBoard(input).identity) }.getOrNull(), "firmware")
+                FlashOperation.IMPORT -> match(Board.ofImage(input, info.chipKey), "flash image")
+                FlashOperation.RESTORE, FlashOperation.RESTORE_BOOT -> match(Board.ofImage(input, info.chipKey), "backup")
+                // A user-data backup is the FM-1's format only.
+                FlashOperation.RESTORE_DATA -> match(Board.FM1, "user-data backup")
+            }
+            // An SMK-37 can carry the FM-1's flash parts, so the chip check above does not tell them apart.
+            require(!Smk37.isSmk37Chip(info.flashId) && !Smk37.isSmk37Hardware(before) &&
+                !Smk37Layout.analyze(before, info.chipKey).smk37Evidence) {
+                "FM-1 write plans do not apply to an SMK-37"
+            }
             require(FirmwarePackage.sha256(input) == inputHash) { "Input changed" }
             val analysis = FlashLayout.analyze(before, info.chipKey)
             require(analysis.fm1Evidence && analysis.layoutValid) { "Insufficient FM-1 evidence" }

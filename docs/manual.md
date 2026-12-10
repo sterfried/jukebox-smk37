@@ -53,6 +53,14 @@ jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved f
 - Each timestamped `.bin` holds the full flash image. Keep it with its matching `.json`, which includes the checksum and device information used to verify the backup. Byte-identical consecutive backups in the same record keep the newest timestamp.
 - To move a record between libraries, copy its whole folder, including `record.json`. Within one library, use **copy to device** to transfer a record between profiles. If you only have a BIN file, import it through **+ new record → from file**.
 
+## SMK-37
+
+An SMK-37 (Pro, Elite or MKE-P37) is read in download mode (with m-bootloader: hold SEQ REC while switching it on). jukebox knows it is an SMK-37 by its calibration record at `0xC1224`, m-bootloader's calibration copy at `0xFF000`, an SMK-37 m-bootloader, its own flash part `EB 60 14`, or SMK-37 firmware. The flash part alone never decides: SMK-37s also use the FM-1's parts. Each read is done twice and saved as `smk37/smk37-<time>-<sha>.bin` with a `.txt` report.
+
+SMK-37 profiles live in `records/` like the FM-1's, with `"board": "smk37"` in `device.json`. They're listed from download mode only. A record's saves are whole flash images.
+
+A write plan never changes the boot head (`0x0000-0x4000`), BTIF and USRTRIM (`0xC0000-0xC2000`), USR (`0xF4000-0xFE000`) or the last sectors (`0xFE000-0x100000`). An install writes the app area (`0x4000-0x9D000`) from a package for the keyboard's model and keeps settings and presets: stock firmware erases calibration when it finds the presets area blank. A restore writes everything else from that same unit's own save. Before writing, jukebox checks that the flash still matches what it read. It reads back every sector, then the whole chip.
+
 ## Technical notes
 
 - Jukebox checks the physical UID and flash layout before a write. It compares two flash reads, verifies the saved backup, and reads the written image back. Firmware switches and restores preserve the bootloader and factory sector. A standalone m-bootloader install is a separate confirmed operation.
