@@ -1,4 +1,12 @@
-<h1><img src="docs/images/jukebox-icon.png" width="42" height="42" alt=""> jukebox</h1>
+<h1><img src="docs/images/jukebox-icon.png" width="42" height="42" alt=""> jukebox-smk37</h1>
+
+> [!IMPORTANT]
+> **This is an independently maintained fork of [jukebox](https://github.com/dreaminganimal/jukebox) with M-VAVE SMK-37 support.**
+> It is not the official jukebox and isn't maintained or supported by its author, [dreaminganimal](https://github.com/dreaminganimal).
+> For the FM-1, the newest features and the official releases, use the original: **https://github.com/dreaminganimal/jukebox**.
+> Please report problems with this fork [here](../../issues), not upstream.
+>
+> This fork is based on jukebox 1.6. The rest of this README is the original's, plus an [SMK-37](#smk-37) section.
 
 ![A blue-label record spinning in the jukebox cabinet](docs/images/jukebox-cabinet.gif)
 
@@ -57,4 +65,4 @@ The SMK-37 tests use flash images and packages from outside the repository, and 
 
 ## Credits
 
-jukebox draws on Chris Johnson's FM-1 Backup & Restore, ekim-pl's Android FM-1 Flasher, Julius Vitkauskas's M-Flasher and m-bootloader, and The Firmware Hub's catalog. The [third-party notices](notices/) identify the upstream revisions and license texts.
+jukebox is by [dreaminganimal](https://github.com/dreaminganimal) ([original repository](https://github.com/dreaminganimal/jukebox)); this fork adds SMK-37 support. jukebox draws on Chris Johnson's FM-1 Backup & Restore, ekim-pl's Android FM-1 Flasher, Julius Vitkauskas's M-Flasher and m-bootloader, and The Firmware Hub's catalog. The [third-party notices](notices/) identify the upstream revisions and license texts.
