@@ -6,7 +6,7 @@
 > For the FM-1, the newest features and the official releases, use the original: **https://github.com/dreaminganimal/jukebox**.
 > Please report problems with this fork [here](../../issues), not upstream.
 >
-> This fork is based on jukebox 1.6. The rest of this README is the original's, plus an [SMK-37](#smk-37) section.
+> This fork is based on jukebox 1.9. The rest of this README is the original's, plus an [SMK-37](#smk-37) section.
 
 ![A blue-label record spinning in the jukebox cabinet](docs/images/jukebox-cabinet.gif)
 
