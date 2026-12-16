@@ -13,9 +13,9 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
- * SMK-37 profiles and records in a real library folder, switching through the real USB connection code
- * against a simulated chip loaded with a real Elite's dump (JUKEBOX_SMK37_DUMPS/unit-elite.bin) and the
- * catalog's Elite packages (JUKEBOX_SMK37_ELITE).
+ * SMK-37 profiles and records go through the FM-1's own switch (switchConnected, backupConnected): a real
+ * library folder, the real USB connection code against a simulated chip loaded with a real Elite's dump
+ * (JUKEBOX_SMK37_DUMPS/unit-elite.bin), and the catalog's Elite packages (JUKEBOX_SMK37_ELITE).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -58,6 +58,7 @@ class Smk37RecordsTest {
 
     /** The loader's side with erase/program into [memory] (as in Smk37WriteTest). */
     private class Chip(val memory: ByteArray) : ScsiTransport, java.io.Closeable {
+        var restarts = 0
         override fun close() {}
         override fun execute(cdb: ByteArray, inputLength: Int, output: ByteArray): ByteArray {
             val op = if (cdb.size == 6) 0x12 else ((cdb[0].toInt() and 255) shl 8) or (cdb[1].toInt() and 255)
@@ -73,122 +74,125 @@ class Smk37RecordsTest {
                 0xFC42 -> data[2] = 7
                 0xFB01 -> memory.fill(-1, address, address + FlashLayout.SECTOR)
                 0xFB04 -> for (i in output.indices) memory[address + i] = (memory[address + i].toInt() and output[i].toInt()).toByte()
+                0xFB06, 0xFB08 -> restarts++ // the restart program and its jump
                 else -> error("Unexpected opcode ${"%04X".format(op)}")
             }
             return data
         }
     }
 
+    private val running = FirmwareIdentity("SMK-37 Elite", "400")
+
+    private fun connected(memory: ByteArray) = Chip(memory).let { chip -> chip to UsbBootConnection(chip, 12).also { it.verifyLoader() } }
+
+    private fun switch(shelf: Shelf, p: Profile, flash: UsbBootConnection, target: Target, identity: FirmwareIdentity? = running) =
+        switchConnected(shelf, p, identity, target, target.smk37?.bytes ?: shelf.readSave(requireNotNull(target.save)), flash) {}
+
     @Test
-    fun smk37ProfilesStayOutOfTheFm1ListAndFm1ProfilesFileFormatIsUnchanged() {
+    fun smk37ProfilesAreMadeLikeTheFm1sAndKeepTheFm1FileFormat() {
         val shelf = library()
         val fm1 = shelf.profile("my FM-1", "old")
-        val fm1Json = String(shelf.bytes(fm1.dir.findFile("device.json")!!))
-        assertFalse(fm1Json.contains("board"))
-        val unit = unit()
+        assertFalse(String(shelf.bytes(fm1.dir.findFile("device.json")!!)).contains("board"))
+        val smk = shelf.profile("my SMK-37", "smk37", board = "smk37")
+        assertEquals("smk37", shelf.profiles().single { it.dir.name == "my SMK-37" }.board)
+        // Made in instrument mode, an SMK-37 profile takes whichever part the unit carries; an FM-1 profile its own.
+        assertTrue(shelf.chipMatches(smk, 0x856014L) && shelf.chipMatches(smk, Smk37.JEDEC))
+        assertFalse(shelf.chipMatches(fm1, Smk37.JEDEC))
         val info = DeviceDiagnostics(0x856014L, 0x980F, FlashLayout.SIZE, "smk-unit")
-        val smk = Smk37Records(shelf).pair("my SMK-37", info, unit, "h1 festival")
-        assertEquals("smk37", smk.board)
-        assertEquals(listOf("my FM-1"), shelf.profiles().filter { it.board == "fm1" }.map { it.dir.name })
-        assertEquals(listOf("my SMK-37"), shelf.profiles().filter { it.board == "smk37" }.map { it.dir.name })
-        assertEquals("old", smk.chip) // this Elite carries the FM-1's flash part
-        // Pairing again, or pairing an FM-1 profile to it, is refused.
-        assertThrows(IllegalArgumentException::class.java) { Smk37Records(shelf).pair("again", info, unit, "x") }
+        shelf.bind(smk, info)
         assertThrows(IllegalStateException::class.java) { shelf.bind(fm1, info) }
     }
 
     @Test
-    fun pairingKeepsTheCurrentSetupAndRecognisesItOnTheKeyboard() {
+    fun anFm1ProfileRefusesAnSmk37AndTheOtherWayRound() {
         val shelf = library()
-        val records = Smk37Records(shelf)
-        val unit = unit()
-        val info = DeviceDiagnostics(0x856014L, 0x980F, FlashLayout.SIZE, "smk-unit")
-        val p = records.pair("SMK-37 Elite", info, unit, "h1 festival")
-        val listing = records.listing(p, info, unit)
-        assertEquals(listOf("h1 festival"), listing.records.map { it.first.dir.name })
-        assertEquals("h1 festival", listing.current?.dir?.name)
-        val save = listing.records.single().second!!
-        assertEquals("SMK-37 Elite", save.info.getString("model"))
-        assertEquals("SMK-37 Elite_400", save.info.getString("firmware"))
-        assertEquals(DeviceDiagnostics(0x856014L, 0x980F, FlashLayout.SIZE, "smk-unit"), records.saveInfo(save))
-        assertArrayEquals(unit, shelf.readSave(save))
-        // A changed setting: no exact save, the active record still counts as the one on the keyboard.
-        val changed = unit.copyOf().also { it[0x9D010] = 1 }
-        assertEquals("h1 festival", records.current(p, info, changed)?.dir?.name)
+        val memory = unit()
+        val (_, flash) = connected(memory)
+        val fm1 = shelf.profile("my FM-1", "old")
+        val record = shelf.create(fm1, "Live set")
+        val failure = assertThrows(IllegalStateException::class.java) {
+            backupConnected(shelf, fm1, null, record, flash) {}
+        }
+        assertEquals("This is an SMK-37. Choose an SMK-37 profile.", failure.message)
+        assertTrue(shelf.history(record).isEmpty())
+        // FM-1 firmware is refused on an SMK-37 profile before anything is written.
+        val smk = shelf.profile("Elite", "smk37", board = "smk37")
+        val fm1Package = File(env("JUKEBOX_SMK37_DUMPS"), "fm1/h1-fm1.fwsc").also { assumeTrue(it.exists()) }.readBytes()
+        val before = memory.copyOf()
+        val refused = assertThrows(IllegalStateException::class.java) {
+            switch(shelf, smk, flash, Target(newName = "h1", smk37 = Smk37Package("h1", "h1", fm1Package)))
+        }
+        assertTrue(refused.message!!, refused.message!!.startsWith("No firmware was written."))
+        assertArrayEquals(before, memory)
     }
 
     @Test
-    fun newRecordsAndSwitchesRoundTripThroughTheConnection() {
+    fun aBackupSavesTheSmk37sModelAndPairsTheUnit() {
         val shelf = library()
-        val records = Smk37Records(shelf)
+        val memory = unit()
+        val (chip, flash) = connected(memory)
+        val p = shelf.profile("Elite", "smk37", board = "smk37")
+        val record = shelf.create(p, "h1 festival")
+        backupConnected(shelf, p, running, record, flash) {}
+        // As on the FM-1: a setup no record knows yet gets a record of its own, named after its firmware.
+        val saved = shelf.records(p).single { shelf.history(it).isNotEmpty() }
+        val save = shelf.history(saved).single()
+        assertEquals("SMK-37 Elite", save.info.getString("model"))
+        assertEquals("SMK-37 Elite_400", save.info.getString("product"))
+        assertArrayEquals(memory, shelf.readSave(save))
+        assertEquals(flash.diagnostics!!.uid, shelf.boundUid(p))
+        assertEquals(saved.id, shelf.activeMidiRecord(p, running))
+        assertTrue(chip.restarts > 0)
+    }
+
+    @Test
+    fun newRecordsAndSwitchesRoundTripThroughTheFm1sSwitch() {
+        val shelf = library()
         val unit = unit()
         val memory = unit.copyOf()
-        val flash = UsbBootConnection(Chip(memory), 12).also { it.verifyLoader() }
-        val info = requireNotNull(flash.diagnostics)
-        val p = records.pair("SMK-37 Elite", info, unit, "h1 festival")
-        val h1 = records.current(p, info, unit)!!
+        val (_, flash) = connected(memory)
+        val p = shelf.profile("SMK-37 Elite", "smk37", board = "smk37")
 
-        // A new record from Snoop37: the h1 setup saved first, then installed, then saved into the new record.
-        val install = Smk37WritePlan.install(memory.copyOf(), info, snoop())
-        val snoopRecord = records.switch(p, info, memory.copyOf(), h1, { shelf.create(p, "Snoop37") }) {
-            Smk37Writer.apply(flash, memory.copyOf(), install)
-        }
+        // The first new record: the setup already on the keyboard is saved into a record of its own first.
+        val product = switch(shelf, p, flash, Target(newName = "Snoop37", smk37 = Smk37Package("Snoop37 1.0", "Snoop37", snoop())))
+        assertEquals("SMK-37 Elite_900", product)
         assertEquals("SMK-37 Elite_900", Smk37Layout.analyze(memory, 0x980F).identity)
-        assertEquals(snoopRecord.id, records.current(p, info, memory)?.id)
+        val (first, snoopRecord) = shelf.records(p).partition { it.dir.name != "Snoop37" }.let { it.first.single() to it.second.single() }
+        assertArrayEquals(unit, shelf.readSave(shelf.history(first).single()))
+        assertEquals(snoopRecord.id, shelf.activeMidiRecord(p, FirmwareIdentity("SMK-37 Elite", "900")))
+        assertEquals("SMK-37 Elite", shelf.history(snoopRecord).single().info.getString("model"))
 
-        // Snoop37 changes a setting; a third record from Vector37.
+        // Snoop37 changes a setting; a third record from Vector37 saves that into Snoop37's record first.
         memory[0x9D020] = 0x11
         val beforeVector = memory.copyOf()
-        val vectorPlan = Smk37WritePlan.install(memory.copyOf(), info, vector())
-        records.switch(p, info, memory.copyOf(), records.current(p, info, memory), { shelf.create(p, "Vector37") }) {
-            Smk37Writer.apply(flash, memory.copyOf(), vectorPlan)
-        }
-        // Snoop37's record got its changed setting saved before the switch.
+        switch(shelf, p, flash, Target(newName = "Vector37", smk37 = Smk37Package("Vector37", "Vector37", vector())),
+            FirmwareIdentity("SMK-37 Elite", "900"))
         assertArrayEquals(beforeVector, shelf.readSave(shelf.history(snoopRecord).first()))
 
-        // Back to h1: the unit is the original dump again, byte for byte.
-        val h1Save = shelf.history(h1).first()
-        val back = records.restorePlan(memory.copyOf(), info, h1, h1Save)
-        records.switch(p, info, memory.copyOf(), records.current(p, info, memory), { h1 }) {
-            Smk37Writer.apply(flash, memory.copyOf(), back)
-        }
+        // Back to the first record: the unit is the original dump again, byte for byte.
+        val running = FirmwareIdentity("SMK-37 Elite", Smk37Layout.analyze(memory, 0x980F).identity!!.substringAfterLast('_'))
+        switch(shelf, p, flash, Target(record = first, save = shelf.latestSave(first)), running)
         assertArrayEquals(unit, memory)
-        assertEquals(h1.id, records.current(p, info, memory)?.id)
         // And to Snoop37 with its saved setting.
-        val toSnoop = records.restorePlan(memory.copyOf(), info, snoopRecord, shelf.history(snoopRecord).first())
-        records.switch(p, info, memory.copyOf(), h1, { snoopRecord }) { Smk37Writer.apply(flash, memory.copyOf(), toSnoop) }
+        switch(shelf, p, flash, Target(record = snoopRecord, save = shelf.latestSave(snoopRecord)), this.running)
         assertArrayEquals(beforeVector, memory)
-        assertEquals(listOf("h1 festival", "Snoop37", "Vector37"), shelf.records(p).map { it.dir.name })
-    }
-
-    @Test
-    fun aFailedWriteLeavesNoNewRecordAndTheCurrentSetupSaved() {
-        val shelf = library()
-        val records = Smk37Records(shelf)
-        val unit = unit()
-        val info = DeviceDiagnostics(0x856014L, 0x980F, FlashLayout.SIZE, "smk-unit")
-        val p = records.pair("SMK-37 Elite", info, unit, "h1 festival")
-        val changed = unit.copyOf().also { it[0x9D030] = 5 }
-        assertThrows(java.io.IOException::class.java) {
-            records.switch(p, info, changed, records.current(p, info, changed), { shelf.create(p, "never") }) {
-                throw java.io.IOException("unplugged")
-            }
-        }
-        assertEquals(listOf("h1 festival"), shelf.records(p).map { it.dir.name })
-        assertArrayEquals(changed, shelf.readSave(shelf.history(shelf.records(p).single()).first()))
+        assertEquals(setOf(first.dir.name, "Snoop37", "Vector37"), shelf.records(p).map { it.dir.name }.toSet())
     }
 
     @Test
     fun anotherUnitsRecordIsNotRestored() {
         val shelf = library()
-        val records = Smk37Records(shelf)
-        val unit = unit()
-        val info = DeviceDiagnostics(0x856014L, 0x980F, FlashLayout.SIZE, "smk-unit")
-        val p = records.pair("SMK-37 Elite", info, unit, "h1 festival")
-        val r = shelf.records(p).single()
-        val other = info.copy(uid = "another unit")
-        assertEquals("Backup device identity is missing or different", assertThrows(IllegalArgumentException::class.java) {
-            records.restorePlan(unit, other, r, shelf.history(r).first())
-        }.message)
+        val memory = unit()
+        val (_, flash) = connected(memory)
+        val p = shelf.profile("Elite", "smk37", board = "smk37")
+        val record = shelf.create(p, "borrowed")
+        val info = requireNotNull(flash.diagnostics).copy(uid = "another unit")
+        shelf.save(record, memory.copyOf().also { it[0x9D040] = 3 }, info, "x", "SMK-37 Elite_400", "", model = "SMK-37 Elite")
+        val before = memory.copyOf()
+        val failure = assertThrows(IllegalStateException::class.java) {
+            switch(shelf, p, flash, Target(record = record, save = shelf.latestSave(record)))
+        }
+        assertTrue(failure.message!!, failure.message!!.contains("Backup device identity is missing or different"))
+        assertArrayEquals(before, memory)
     }
 }

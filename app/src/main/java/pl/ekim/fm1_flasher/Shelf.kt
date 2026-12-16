@@ -312,9 +312,17 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     fun chipLabel(board: String, flashId: Long) =
         if (board == "smk37" && Smk37.isSmk37Chip(flashId)) "smk37" else ChipDetector.classify(flashId).name.lowercase()
 
+    /**
+     * Whether a profile's chip fits this flash part. An SMK-37 profile made in instrument mode has chip "smk37",
+     * which is any part an SMK-37 carries (its own, or one of the FM-1's).
+     */
+    fun chipMatches(profile: Profile, flashId: Long) =
+        profile.chip == chipLabel(profile.board, flashId) || profile.board == "smk37" && profile.chip == "smk37" &&
+            (Smk37.isSmk37Chip(flashId) || ChipDetector.classify(flashId) != FlashChip.UNKNOWN)
+
     fun bind(profile: Profile, info: DeviceDiagnostics) {
         val uid = requireNotNull(info.uid) { "The loader could not read the unit ID." }
-        check(profile.chip == chipLabel(profile.board, info.flashId)) {
+        check(chipMatches(profile, info.flashId)) {
             "The chip differs from the selected profile."
         }
         val device = if (profile.board == "smk37") "SMK-37" else "FM-1"

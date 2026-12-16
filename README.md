@@ -46,12 +46,11 @@ See the [jukebox manual](docs/manual.md) for backups, firmware browsing, and tro
 
 ## SMK-37
 
-jukebox also works with the **M-VAVE SMK-37** (Pro, Elite and MKE-P37), which has the FM-1's chip. It reaches an SMK-37 in download mode: with m-bootloader installed, hold **SEQ REC** while switching it on.
+jukebox also works with the **M-VAVE SMK-37** (Pro, Elite and MKE-P37), which has the FM-1's chip, and it works the same way: connect the keyboard, pick or create its profile, and switch between records. jukebox puts it in download mode itself; if its firmware doesn't respond, it asks you to switch it on while holding **SEQ REC** (needs m-bootloader). An SMK-37 already in download mode opens its profile too.
 
-- **Read and keep.** Every read is checked twice and saved with a report in `smk37/`.
-- **Records.** Pair the keyboard with a profile, keep setups as records, and switch between them. The current setup is always saved before a switch.
-- **Install.** Download SMK-37 firmware from the mutant.cloud and genkigenki lists. Packages are checked against the lists' SHA-256 before they're saved in `smk37/firmware/`.
+- **New records** come from the SMK-37 firmware lists (mutant.cloud and genkigenki), for the keyboard's own model. Packages are checked against the lists' SHA-256 and kept in `smk37/firmware/` for offline use.
 - **Never touched.** The boot area (m-bootloader, so SEQ REC always works), the key calibration, pairings, factory sounds, m-bootloader's calibration copy and the Bluetooth address. Every write is read back and compared byte for byte.
+- **Only its own records.** A record is restored only onto the SMK-37 it was saved from, so SMK-37 records can't be copied to another device.
 - **The right board.** SMK-37 firmware only goes on an SMK-37, FM-1 firmware only on an FM-1. jukebox recognizes SMK-37 hardware even when it runs FM-1 firmware or carries the FM-1's flash part.
 
 ## Build from Source

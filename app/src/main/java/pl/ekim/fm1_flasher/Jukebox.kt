@@ -47,8 +47,6 @@ class Jukebox : Activity() {
     private lateinit var body: LinearLayout
     private var page = ""
     private var pageBack: (() -> Unit)? = null
-    /** The SMK-37 download-mode session, kept open after a read: its RAM loader does not take a second connection. */
-    private var smk37Session: UsbBootConnection? = null
     private var libraryPickerOpen = false
     private var preparingLibrary = false
     private var librarySetupDialog: AlertDialog? = null
@@ -175,8 +173,6 @@ class Jukebox : Activity() {
         backupDialog?.dismiss()
         librarySetupDialog?.dismiss()
         recoveryUnit?.close()
-        // A write in progress keeps its connection: its worker closes it when the write is done.
-        if (!smk37Writing) smk37Session?.close()
         catalogReader.shutdownNow()
         reader.shutdownNow()
         profileReader.shutdownNow()
@@ -458,7 +454,7 @@ class Jukebox : Activity() {
         else {
             progressChecklist = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             body.addView(progressChecklist)
-            renderProgress(checklist, "waiting for the FM-1 to reconnect…")
+            renderProgress(checklist, "waiting for the ${returningProfile?.deviceName ?: "FM-1"} to reconnect…")
         }
     }
 
@@ -475,7 +471,7 @@ class Jukebox : Activity() {
             id = android.R.id.list
             divider = null
             val message = TextView(context).apply {
-                text = "Your FM-1 is running ${prompt.title}."
+                text = "Your ${profile?.deviceName ?: "FM-1"} is running ${prompt.title}."
                 textSize = 16f
                 setPadding(dp(24), dp(8), dp(24), dp(12))
             }
@@ -508,7 +504,7 @@ class Jukebox : Activity() {
         }
         val dialog = AlertDialog.Builder(uiContext)
             .setTitle("Name a new record for this backup")
-            .setMessage("Your FM-1 is running ${prompt.title}.")
+            .setMessage("Your ${profile?.deviceName ?: "FM-1"} is running ${prompt.title}.")
             .setView(input)
             .setNegativeButton("cancel") { _, _ -> cancel() }
             .setPositiveButton("proceed", null)
@@ -703,13 +699,6 @@ class Jukebox : Activity() {
         if (recoveryUnit != null && instrument.recoveryDevice()?.deviceId != recoveryUnit?.attachment) {
             waiting()
         }
-        smk37Session?.let { held ->
-            if (instrument.recoveryDevice()?.deviceId != held.attachmentId) {
-                held.close()
-                smk37Session = null
-                if (page == "smk37" || page == "smk37Done") waiting()
-            }
-        }
         val current = instrument.single()
         val midiReady = bootloaderReconnect?.let { pending ->
             pending.ready(current?.endpoint, instrument.recoveryStillAttached(pending.attachmentId),
@@ -727,7 +716,7 @@ class Jukebox : Activity() {
         waitingLibraryButton?.visibility = if (current == null && recoveryDevice == null &&
             reconnectUntil == 0L && instrument.midi.devices().isEmpty()) View.VISIBLE else View.GONE
         if (page == "recoveryError" && recoveryDevice?.deviceId != failedAttachment) waiting()
-        if (resumed && page == "waiting" && recoveryDevice != null && smk37Session == null &&
+        if (resumed && page == "waiting" && recoveryDevice != null &&
             reconnectProgress == null &&
             (reconnectUntil == 0L || (returningProduct == null && bootloaderReconnect == null))) {
             openRecovery()
@@ -736,7 +725,7 @@ class Jukebox : Activity() {
         if (page == "waiting" && instrument.midi.devices().size > 1) {
             if (reconnectProgress != null) return
             returningProfile = null
-            waiting("Connect one FM-1 at a time to choose its profile.")
+            waiting("Connect one device at a time to choose its profile.")
             return
         }
         val checkingSettingsConnection = page == "settings" && port == null && recoveryUnit == null
@@ -790,7 +779,7 @@ class Jukebox : Activity() {
                             if (returningProfile == null) ErrorLog.record(this, "USB MIDI", "identifying the FM-1", it,
                                 "USB %04x:%04x".format(current.usb.vendorId, current.usb.productId))
                             waiting((it.message ?: "FM-1 identity unavailable.") +
-                                "\n\nIf this is your FM-1 and it has m-bootloader, hold REC while powering on to open it in recovery mode. On an SMK-37, ${Smk37.DOWNLOAD_MODE_HINT}.",
+                                "\n\nIf it has m-bootloader, turn it on while holding REC (FM-1) or SEQ REC (SMK-37) to open it in download mode.",
                                 keepCabinet = reconnectUntil != 0L)
                         }
                 }
@@ -808,20 +797,25 @@ class Jukebox : Activity() {
             try {
                 val info = requireNotNull(flash.diagnostics)
                 require(info.capacity == FlashLayout.SIZE) { "Unexpected flash size ${info.capacity}" }
-                if (Smk37.readOnlyByChip(info.flashId, info.chipKey)) return@readPage smk37Dump(flash, info)
+                require(info.chipKey == 0x980F) { "This device's chip isn't an FM-1's or an SMK-37's." }
                 val image = Recovery.readAll(ReadOnlyFlash(flash)) {
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
                 }
-                // SMK-37s also carry the FM-1's flash parts: what is on the flash decides. Anything that is
-                // not an FM-1 gets the read-only dump and report, never the records.
-                if (!FlashLayout.analyze(image, info.chipKey).fm1Evidence || Smk37.isSmk37Hardware(image))
-                    return@readPage smk37Dump(flash, info, image)
+                // SMK-37s also carry the FM-1's flash parts: what is on the flash decides.
+                if (Board.ofDevice(image, info.flashId) == Board.SMK37) {
+                    require(Smk37Layout.analyze(image, info.chipKey).bootValid) { "This SMK-37's boot area does not verify." }
+                    return@readPage RecoveryUnit(flash, platformSha256(image), "smk37",
+                        Smk37.identity(image)?.substringBeforeLast('_'))
+                }
+                require(FlashLayout.analyze(image, info.chipKey).fm1Evidence) {
+                    "This flash doesn't identify a supported FM-1 or SMK-37."
+                }
                 RecoveryUnit(flash, platformSha256(image))
             } catch (e: Exception) {
                 flash.close()
                 throw e
             }
-        }, "Identifying the connected device…", discard = { (it as? RecoveryUnit)?.close(); (it as? Smk37Dump)?.connection?.close() }, failed = { failure ->
+        }, "Identifying the connected device…", discard = { it.close() }, failed = { failure ->
             if (instrument.recoveryDevice()?.deviceId != device.deviceId) {
                 waiting()
                 return@readPage
@@ -834,8 +828,7 @@ class Jukebox : Activity() {
             body.addView(text(failure.message ?: "Couldn’t identify the connected device.", 16, grey))
             action("retry") { openRecovery() }
         }) { loaded ->
-            if (loaded is Smk37Dump) return@readPage smk37Page(loaded)
-            val unit = loaded as RecoveryUnit
+            val unit = loaded
             if (instrument.recoveryDevice()?.deviceId != unit.attachment) {
                 unit.close()
                 waiting()
@@ -849,358 +842,6 @@ class Jukebox : Activity() {
             CabinetSession.connected(unit.info.uid?.let { OutgoingBackup(it, unit.imageHash) })
             deviceList()
         }
-    }
-
-    private class Smk37Dump(val report: Smk37.Report, val text: String, val saved: String, val connection: UsbBootConnection,
-                            val image: ByteArray)
-
-    /**
-     * SMK-37 read-only spike: read the whole flash twice through [ReadOnlyFlash], keep it only if
-     * both reads agree, save the image and its report under smk37/ in the library, close the
-     * connection. Never reaches FlashWritePlan, records or profiles.
-     */
-    private fun smk37Dump(flash: UsbBootConnection, info: DeviceDiagnostics, first: ByteArray? = null): Smk37Dump {
-        try {
-            require(info.capacity == FlashLayout.SIZE) { "Unexpected flash size ${info.capacity}" }
-            val readOnly = ReadOnlyFlash(flash)
-            fun read() = Recovery.readAll(readOnly) {
-                if (Thread.currentThread().isInterrupted) throw InterruptedException()
-            }
-            val image = first ?: read()
-            check(read().contentEquals(image)) { "Two reads of the flash differ. Reconnect and try again." }
-            val report = Smk37.describe(image, info.chipKey, info.flashId)
-            val text = Smk37.text(report) + "unit id     ${info.uid ?: "unknown"}\nloader      ${info.loader ?: "?"}\n"
-            val store = requireNotNull(shelf) { "Choose a library folder first." }
-            val dir = store.folder(store.root, "smk37")
-            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(Date())
-            val name = "smk37-$stamp-${report.sha256.take(8)}"
-            store.put(dir, "$name.bin", image)
-            store.put(dir, "$name.txt", text.toByteArray())
-            return Smk37Dump(report, text, "smk37/$name.bin", flash, image)
-        } catch (e: Exception) {
-            flash.close()
-            throw e
-        }
-    }
-
-    private fun smk37Page(dump: Smk37Dump) {
-        dump.report.identity?.substringBeforeLast('_')?.let { smk37Model = it }
-        if (smk37Session !== dump.connection) smk37Session?.close()
-        smk37Session = dump.connection
-        CabinetSession.disconnected()
-        base("smk37", "SMK-37", back = { smk37Done() })
-        body.addView(text(if (dump.report.looksLikeSmk37) "SMK-37 read (nothing was written)"
-            else "Read a device that is not a recognised FM-1 or SMK-37 (nothing was written)", 18))
-        body.addView(text("Saved ${dump.saved} and its report in your library.", 15, grey))
-        body.addView(text(dump.text, 12, grey).apply { typeface = Typeface.MONOSPACE; setTextIsSelectable(true) })
-        action("read again") { smk37ReadAgain() }
-        if (dump.report.looksLikeSmk37 && dump.report.layout.bootValid) {
-            smk37Current = dump
-            action("records") { smk37RecordsPage(dump) }
-            action("install firmware") { smk37InstallList(dump) }
-            action("restore a dump") { smk37RestoreList(dump) }
-        }
-        action("SMK-37 firmware") { smk37Catalog(dump.report.identity?.substringBeforeLast('_')) }
-    }
-
-    /** The SMK-37 read last (its image is what a write plan starts from). */
-    private var smk37Current: Smk37Dump? = null
-    @Volatile private var smk37Writing = false
-
-    private fun smk37Back() = smk37Current?.let { smk37Page(it) } ?: smk37Done()
-
-    private fun smk37Records() = Smk37Records(requireNotNull(shelf ?: loadShelf()) { "Choose a library folder first." })
-
-    /** This keyboard's profile and records; pairing first if it has none. */
-    private fun smk37RecordsPage(dump: Smk37Dump) {
-        val info = requireNotNull(dump.connection.diagnostics)
-        smk37Current = dump
-        base("smk37Records", "SMK-37 records", back = { smk37Page(dump) })
-        readPage({ smk37Records().let { r -> r.profile(info)?.let { r.listing(it, info, dump.image) } } }, "Reading records…") { listing ->
-            val records = smk37Records()
-            val label = records.label(dump.image)
-            if (listing == null) {
-                body.addView(text("This SMK-37 (unit ${info.uid}) has no profile yet. Pairing it keeps its current setup " +
-                    "($label) as the first record; later records switch between setups.", 16, grey))
-                action("pair this SMK-37") {
-                    nameDialog("profile name", "SMK-37 Elite", "next") { name ->
-                        nameDialog("name of the current setup", label, "pair") { first ->
-                            base("busy", "SMK-37 records")
-                            readPage({ records.pair(name, info, dump.image, first) }, "Pairing and saving the current setup…",
-                                failed = { smk37RecordsPage(dump); notice(it.message ?: "Pairing failed.") }) { smk37RecordsPage(dump) }
-                        }
-                    }
-                }
-                return@readPage
-            }
-            val current = listing.current
-            body.addView(text("${listing.profile.dir.name} · on the keyboard: ${current?.dir?.name ?: "a setup not saved in a record"}", 16, grey))
-            if (current == null) action("save the current setup as a record") {
-                nameDialog("record name", label, "save") { name ->
-                    readPage({ val r = requireNotNull(shelf).create(listing.profile, name); records.backup(listing.profile, r, dump.image, info) },
-                        "Saving…", failed = { notice(it.message ?: "Saving failed.") }) { smk37RecordsPage(dump) }
-                }
-            } else action("back up ${current.dir.name}") {
-                readPage({ records.backup(listing.profile, current, dump.image, info) }, "Saving…",
-                    failed = { notice(it.message ?: "Saving failed.") }) { notice("Saved ${current.dir.name}."); smk37RecordsPage(dump) }
-            }
-            for ((r, save) in listing.records) {
-                val here = r.id == current?.id
-                val what = save?.let { "${it.info.optString("firmware").ifBlank { "?" }} · ${date(it.time)}" } ?: "no backups"
-                action("${r.dir.name}${if (here) " · on keyboard" else ""}") { smk37RecordMenu(dump, listing, r, here) }
-                body.addView(text(what, 13, grey))
-            }
-            action("+ new record") { smk37NewRecord(dump, listing) }
-        }
-    }
-
-    private fun smk37RecordMenu(dump: Smk37Dump, listing: Smk37Records.Listing, r: Record, here: Boolean) {
-        val opts = mutableListOf<String>()
-        if (!here) opts += "switch to this record"
-        opts += "earlier backups"
-        if (!here) opts += "delete record"
-        AlertDialog.Builder(this).setTitle(r.dir.name).setItems(opts.toTypedArray()) { _, i ->
-            guarded {
-                when (opts[i]) {
-                    "switch to this record" -> {
-                        val save = requireNotNull(shelf).history(r).firstOrNull() ?: error("This record has no backups.")
-                        smk37Switch(dump, listing, r, save)
-                    }
-                    "earlier backups" -> {
-                        val saves = requireNotNull(shelf).history(r)
-                        if (saves.isEmpty()) notice("This record has no backups.")
-                        else AlertDialog.Builder(this).setTitle("${r.dir.name}: restore which backup?")
-                            .setItems(saves.map { "${date(it.time)} · ${it.info.optString("firmware")}" }.toTypedArray()) { _, j ->
-                                guarded { smk37Switch(dump, listing, r, saves[j]) }
-                            }.setNegativeButton("cancel", null).show()
-                    }
-                    "delete record" -> AlertDialog.Builder(this).setTitle("Delete “${r.dir.name}”?")
-                        .setMessage("This deletes the record and all its backups from your phone. It leaves the SMK-37 untouched.")
-                        .setNegativeButton("cancel", null).setPositiveButton("delete") { _, _ ->
-                            guarded { check(r.dir.delete()) { "The folder could not be deleted." }; smk37RecordsPage(dump) }
-                        }.show()
-                }
-            }
-        }.setNegativeButton("close", null).show()
-    }
-
-    /** The record the current setup is saved into before a switch: its own, or a new one named after it. */
-    private fun smk37From(listing: Smk37Records.Listing, label: String): () -> Record = {
-        listing.current ?: run {
-            val store = requireNotNull(shelf)
-            var name = validName(label)
-            var n = 2
-            while (listing.profile.dir.findFile(name) != null) name = validName("$label $n").also { n++ }
-            store.create(listing.profile, name)
-        }
-    }
-
-    private fun smk37Switch(dump: Smk37Dump, listing: Smk37Records.Listing, r: Record, save: Save) {
-        val info = requireNotNull(dump.connection.diagnostics)
-        val records = smk37Records()
-        base("busy", "SMK-37 records")
-        readPage({ records.restorePlan(dump.image, info, r, save) }, "Checking ${r.dir.name}…",
-            failed = { smk37RecordsPage(dump); notice(it.message ?: "This backup can't be restored.") }) { plan ->
-            if (plan.changedSectors.isEmpty()) { smk37RecordsPage(dump); notice("The keyboard already holds this backup."); return@readPage }
-            val from = smk37From(listing, records.label(dump.image))
-            smk37Confirm(dump, plan, "Switch to ${r.dir.name}?",
-                "Saves the current setup into ${listing.current?.dir?.name ?: "a new record"} first, then writes " +
-                    "${plan.changedSectors.size} sectors: firmware, settings and presets as saved on ${date(save.time)}.",
-                wrap = { write ->
-                    var after: ByteArray? = null
-                    records.switch(listing.profile, info, dump.image, from(), { r }) { write().also { after = it } }
-                    requireNotNull(after)
-                },
-                done = { smk37RecordsPage(it) })
-        }
-    }
-
-    private fun smk37NewRecord(dump: Smk37Dump, listing: Smk37Records.Listing) {
-        val info = requireNotNull(dump.connection.diagnostics)
-        val model = dump.report.identity?.substringBeforeLast('_')
-            ?: return notice("This SMK-37's model is unknown: restore one of its records instead.")
-        base("smk37Install", "new record", back = { smk37RecordsPage(dump) })
-        body.addView(text("A new record starts from a package for the $model (from smk37/firmware). The current setup is saved first.", 15, grey))
-        readPage({
-            smk37FirmwareDir().listFiles().filter { it.name?.endsWith(".fwsc", true) == true }.sortedByDescending { it.lastModified() }
-                .mapNotNull { f -> runCatching { FirmwarePackage.inspectSmk37(requireNotNull(shelf).bytes(f)).identity }.getOrNull()
-                    ?.takeIf { it.model == model }?.let { f to it } }
-        }, "Reading smk37/firmware…") { files ->
-            if (files.isEmpty()) body.addView(text("None yet for the $model.", 15, grey))
-            for ((f, id) in files) action("${f.name}  ($id)") {
-                nameDialog("record name", f.name!!.removeSuffix(".fwsc").substringBeforeLast('-'), "next") { name ->
-                    if (listing.profile.dir.findFile(name) != null) return@nameDialog notice("A record with this name already exists.")
-                    val records = smk37Records()
-                    base("busy", "new record")
-                    readPage({ Smk37WritePlan.install(dump.image, info, requireNotNull(shelf).bytes(f)) }, "Checking ${f.name}…",
-                        failed = { smk37RecordsPage(dump); notice(it.message ?: "This package can't be installed.") }) { plan ->
-                        val from = smk37From(listing, records.label(dump.image))
-                        smk37Confirm(dump, plan, "New record “$name” with ${plan.label}?",
-                            "Saves the current setup into ${listing.current?.dir?.name ?: "a new record"} first, then writes " +
-                                "${plan.changedSectors.size} sectors of the firmware area. Settings and presets carry over.",
-                            wrap = { write ->
-                                var after: ByteArray? = null
-                                records.switch(listing.profile, info, dump.image, from(), { requireNotNull(shelf).create(listing.profile, name) }) {
-                                    write().also { after = it }
-                                }
-                                requireNotNull(after)
-                            },
-                            done = { smk37RecordsPage(it) })
-                    }
-                }
-            }
-            action("SMK-37 firmware") { smk37Catalog(model) }
-        }
-    }
-
-    /** Downloaded packages for this keyboard's model, newest first. */
-    private fun smk37InstallList(dump: Smk37Dump) {
-        val model = dump.report.identity?.substringBeforeLast('_')
-        base("smk37Install", "install firmware", back = ::smk37Back)
-        if (model == null) {
-            body.addView(text("This SMK-37 has no SMK-37 firmware on it, so its model is unknown: restore one of its dumps instead.", 16, grey))
-            return
-        }
-        body.addView(text("Packages for the $model in smk37/firmware. Download more from the SMK-37 firmware list.", 15, grey))
-        readPage({
-            smk37FirmwareDir().listFiles().filter { it.name?.endsWith(".fwsc", true) == true }
-                .sortedByDescending { it.lastModified() }
-                .mapNotNull { f ->
-                    runCatching { FirmwarePackage.inspectSmk37(requireNotNull(shelf).bytes(f)).identity }.getOrNull()
-                        ?.takeIf { it.model == model }?.let { f to it }
-                }
-        }, "Reading smk37/firmware…") { files ->
-            if (files.isEmpty()) body.addView(text("None yet for the $model.", 15, grey))
-            for ((f, id) in files) action("${f.name}  ($id)") { smk37PlanInstall(dump, f) }
-            action("SMK-37 firmware") { smk37Catalog(model) }
-        }
-    }
-
-    private fun smk37PlanInstall(dump: Smk37Dump, file: androidx.documentfile.provider.DocumentFile) {
-        val info = requireNotNull(dump.connection.diagnostics)
-        base("busy", "install firmware")
-        readPage({ Smk37WritePlan.install(dump.image, info, requireNotNull(shelf).bytes(file)) }, "Checking ${file.name}…",
-            failed = { smk37InstallList(dump); notice(it.message ?: "This package can't be installed.") }) { plan ->
-            smk37Confirm(dump, plan, "Install ${plan.label} (${file.name})?",
-                "Writes ${plan.changedSectors.size} sectors of the firmware area. Settings and presets stay as they are.")
-        }
-    }
-
-    /** This keyboard's own dumps in smk37/: those whose report names its unit ID. */
-    private fun smk37RestoreList(dump: Smk37Dump) {
-        val info = requireNotNull(dump.connection.diagnostics)
-        base("smk37Restore", "restore a dump", back = ::smk37Back)
-        body.addView(text("This keyboard's dumps in smk37/ (matched by its unit ID ${info.uid}).", 15, grey))
-        readPage({
-            val store = requireNotNull(shelf)
-            val dir = store.folder(store.root, "smk37")
-            val files = dir.listFiles().toList()
-            val reports = files.filter { it.name?.endsWith(".txt") == true }
-                .associateBy({ it.name!!.removeSuffix(".txt").substringAfterLast('-') }, { String(store.bytes(it, 65536)) })
-            files.filter { it.name?.endsWith(".bin") == true && it.length() == FlashLayout.SIZE.toLong() }
-                .sortedByDescending { it.lastModified() }
-                .mapNotNull { f ->
-                    val text = reports[f.name!!.removeSuffix(".bin").substringAfterLast('-')] ?: return@mapNotNull null
-                    fun field(name: String) = text.lineSequence().firstOrNull { it.startsWith(name) }?.substring(12)?.trim()
-                    if (field("unit id") != info.uid) return@mapNotNull null
-                    val part = field("flash part")?.substringBefore(' ')?.removePrefix("0x")?.toLongOrNull(16) ?: return@mapNotNull null
-                    val key = field("chip key")?.removePrefix("0x")?.toIntOrNull(16) ?: return@mapNotNull null
-                    Triple(f, DeviceDiagnostics(part, key, FlashLayout.SIZE, info.uid), field("identity"))
-                }
-        }, "Reading smk37/…") { dumps ->
-            if (dumps.isEmpty()) body.addView(text("No dumps of this keyboard yet.", 15, grey))
-            for ((f, backupInfo, identity) in dumps) action("${f.name}  (${identity ?: "?"})") {
-                base("busy", "restore a dump")
-                readPage({ Smk37WritePlan.restore(dump.image, info, requireNotNull(shelf).bytes(f, FlashLayout.SIZE), backupInfo, f.name!!) },
-                    "Checking ${f.name}…", failed = { smk37RestoreList(dump); notice(it.message ?: "This dump can't be restored.") }) { plan ->
-                    if (plan.changedSectors.isEmpty()) { smk37RestoreList(dump); notice("The keyboard already holds this dump."); return@readPage }
-                    smk37Confirm(dump, plan, "Restore ${f.name}?",
-                        "Writes ${plan.changedSectors.size} sectors: firmware, settings and presets as they were in this dump.")
-                }
-            }
-        }
-    }
-
-    private fun smk37Confirm(dump: Smk37Dump, plan: Smk37WritePlan, title: String, what: String,
-                             wrap: ((() -> ByteArray) -> ByteArray)? = null, done: ((Smk37Dump) -> Unit)? = null) {
-        if (done == null) smk37Page(dump) else smk37RecordsPage(dump)
-        AlertDialog.Builder(this).setTitle(title).setMessage(
-            "$what\n\nNever written: the boot area (m-bootloader), key calibration, pairings, factory sounds, the calibration " +
-                "copy and Bluetooth address.\n\njukebox checks the flash is unchanged since it was read (that read is saved as " +
-                "${dump.saved}), writes, then reads back every sector. Keep the keyboard connected until it says done.\n\n" +
-                "If a write ever fails: ${Smk37.DOWNLOAD_MODE_HINT} and restore a dump."
-        ).setNegativeButton("cancel", null).setPositiveButton(if (plan.kind == Smk37WritePlan.Kind.INSTALL) "install" else "restore") { _, _ ->
-            guarded { smk37Write(dump, plan, wrap, done) }
-        }.show()
-    }
-
-    private fun smk37Write(dump: Smk37Dump, plan: Smk37WritePlan,
-                           wrap: ((() -> ByteArray) -> ByteArray)? = null, done: ((Smk37Dump) -> Unit)? = null) {
-        val flash = dump.connection
-        check(smk37Session === flash) { "The SMK-37 session ended. Read it again." }
-        smk37Writing = true
-        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        base("smk37Writing", "writing")
-        val status = text("Writing ${plan.label}… keep the keyboard connected.", 17, grey)
-        body.addView(status)
-        reader.execute {
-            val result = runCatching {
-                val write = {
-                    Smk37Writer.apply(flash, dump.image, plan) { pct -> runOnUiThread { status.text = "Writing ${plan.label}… $pct%" } }
-                }
-                wrap?.invoke(write) ?: write()
-            }
-            // The verified image as a new dump, so the next plan starts from it and the history keeps it.
-            val saved = result.mapCatching { after ->
-                val store = requireNotNull(shelf)
-                val dir = store.folder(store.root, "smk37")
-                val info = requireNotNull(flash.diagnostics)
-                val report = Smk37.describe(after, info.chipKey, info.flashId)
-                val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(Date())
-                val name = "smk37-$stamp-${report.sha256.take(8)}"
-                val text = Smk37.text(report) + "unit id     ${info.uid ?: "unknown"}\nloader      ${info.loader ?: "?"}\n" +
-                    "written     ${plan.kind.name.lowercase()} ${plan.label}\n"
-                store.put(dir, "$name.bin", after)
-                store.put(dir, "$name.txt", text.toByteArray())
-                Smk37Dump(report, text, "smk37/$name.bin", flash, after)
-            }
-            runOnUiThread {
-                smk37Writing = false
-                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                if (isDestroyed) { flash.close(); return@runOnUiThread }
-                saved.onSuccess { next ->
-                    if (done != null) done(next) else smk37Page(next)
-                    notice("Done: ${plan.label} written and every sector verified. Switch the SMK-37 off and on to start it.")
-                }.onFailure { e ->
-                    ErrorLog.record(this, "USB", "writing the SMK-37", e, plan.label)
-                    base("smk37Done", "SMK-37", back = { smk37Done() })
-                    body.addView(text("The write stopped: ${e.message}\n\nThe boot area was not touched. " +
-                        "${Smk37.DOWNLOAD_MODE_HINT.replaceFirstChar { it.uppercase() }} to reach download mode again, then restore a dump " +
-                        "(the read before this write is ${dump.saved}).", 16, grey))
-                }
-            }
-        }
-    }
-
-    /** Reads again over the session that is still open: a new connection would find the loader silent. */
-    private fun smk37ReadAgain() {
-        val held = smk37Session ?: return waiting()
-        val info = requireNotNull(held.diagnostics)
-        smk37Session = null // the read owns it now: smk37Page takes it back, a failure closes it
-        base("busy", "SMK-37")
-        readPage({ smk37Dump(held, info) }, "Reading the SMK-37 again…",
-            discard = { it.connection.close() },
-            failed = { failure ->
-                base("smk37Done", "SMK-37", back = { smk37Done() })
-                body.addView(text((failure.message ?: "Reading failed.") +
-                    "\n\nUnplug the SMK-37, then plug it back in download mode to read it again.", 16, grey))
-            }) { smk37Page(it) }
-    }
-
-    private fun smk37Done() {
-        base("smk37Done", "SMK-37")
-        body.addView(text("Done. Unplug the SMK-37 (nothing was written to it).\n\nTo read it again, plug it back in download mode: ${Smk37.DOWNLOAD_MODE_HINT}.", 17, grey))
-        action("SMK-37 firmware") { smk37Catalog(smk37Model) }
     }
 
     /** The model of the SMK-37 last read (its firmware's identity), for the firmware list. */
@@ -1230,15 +871,24 @@ class Jukebox : Activity() {
         return store.folder(store.folder(store.root, "smk37"), "firmware")
     }
 
+    /**
+     * The SMK-37 firmware lists: with an SMK-37 profile open, its "+ new record" (pick a firmware, name the record,
+     * and the switch installs it like the FM-1's); without one, a place to browse and download for offline use.
+     */
     private fun smk37Catalog(model: String?, refresh: Boolean = false) {
         val chosen = model?.takeIf { it in Smk37Catalog.modelKeys } ?: "SMK-37 Elite"
         smk37Model = chosen
-        base("smk37Catalog", "SMK-37 firmware", back = { if (smk37Session != null) smk37Done() else waiting() })
-        body.addView(text("Packages for the $chosen. Installing on an SMK-37 isn't enabled yet: jukebox downloads, " +
-            "checks and keeps them in smk37/firmware in your library.", 15, grey))
-        val models = Smk37Catalog.modelKeys.keys.toList()
-        action("show ${models[(models.indexOf(chosen) + 1) % models.size]} packages") {
-            smk37Catalog(models[(models.indexOf(chosen) + 1) % models.size])
+        val forRecord = profile?.board == "smk37"
+        base("smk37Catalog", if (forRecord) "new record" else "SMK-37 firmware",
+            back = { if (forRecord) records() else if (port == null && recoveryUnit == null) waiting() else settings() })
+        body.addView(text("SMK-37 firmware for the $chosen, from mutant.cloud and genkigenki's lists." +
+            if (forRecord) " Pick one to create a record: the current setup is saved first." else "", 15, grey))
+        // A connected SMK-37 takes its own model's firmware only.
+        if (!forRecord || connectedSmk37Model == null) {
+            val models = Smk37Catalog.modelKeys.keys.toList()
+            action("show ${models[(models.indexOf(chosen) + 1) % models.size]} firmware") {
+                smk37Catalog(models[(models.indexOf(chosen) + 1) % models.size])
+            }
         }
         readPage({
             val (releases, offline) = smk37Releases(refresh)
@@ -1250,7 +900,7 @@ class Jukebox : Activity() {
             for (r in releases) {
                 val pkg = r.packages[chosen] ?: continue
                 val saved = have[pkg.fileName] == pkg.size.toLong()
-                action("${r.name} ${r.version}${if (r.prerelease) " (prerelease)" else ""}${if (saved) " ✓" else ""}") {
+                action("${r.name} ${r.version}${if (r.prerelease) " (prerelease)" else ""}${if (saved) "  ·  offline" else ""}") {
                     smk37Release(r, pkg, saved)
                 }
                 if (r.credit.isNotBlank()) body.addView(text(r.credit, 13, grey))
@@ -1261,38 +911,63 @@ class Jukebox : Activity() {
     }
 
     private fun smk37Release(r: Smk37Catalog.Release, pkg: Smk37Catalog.Package, saved: Boolean) {
+        val forRecord = profile?.board == "smk37"
         val details = buildString {
             if (r.about.isNotBlank()) append(r.about).append("\n\n")
             if (r.credit.isNotBlank()) append(r.credit).append("\n")
             r.source?.let { append("source: ").append(it).append("\n") }
             append("listed on ${r.listedOn}${if (r.prerelease) " (a prerelease)" else ""}\n")
             append("package: ${pkg.fileName} (${pkg.product})\n")
-            append("SHA-256: ${pkg.sha256.take(16)}…\n\n")
-            append(if (saved) "Saved in smk37/firmware." else "Installing on an SMK-37 isn't enabled yet; download keeps it in smk37/firmware.")
+            append("SHA-256: ${pkg.sha256.take(16)}…")
+            if (saved) append("\n\nSaved for offline use.")
         }
-        val dialog = AlertDialog.Builder(this).setTitle("${r.name} ${r.version}").setMessage(details)
+        val dialog = AlertDialog.Builder(uiContext).setTitle("${r.name} ${r.version}").setMessage(details)
             .setNegativeButton("close", null)
         r.source?.takeIf { it.startsWith("https://") }?.let { url ->
             dialog.setNeutralButton("source") { _, _ -> guarded { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } }
         }
-        if (!saved) dialog.setPositiveButton("download") { _, _ -> guarded { smk37Download(r, pkg) } }
+        if (forRecord) dialog.setPositiveButton("create record") { _, _ -> guarded { smk37NewRecord(r, pkg) } }
+        else if (!saved) dialog.setPositiveButton("download") { _, _ -> guarded { smk37Download(r, pkg) } }
         dialog.show()
+    }
+
+    /** The package (downloaded and checked first, if needed), a name, then the same switch as the FM-1's. */
+    private fun smk37NewRecord(r: Smk37Catalog.Release, pkg: Smk37Catalog.Package) {
+        base("busy", "new record", back = { smk37Catalog(pkg.model) })
+        readPage({ smk37Package(r, pkg) }, "Getting ${r.name} ${r.version}…", failed = {
+            smk37Catalog(pkg.model)
+            notice(it.message ?: "Download failed.")
+        }) { bytes ->
+            smk37Catalog(pkg.model)
+            newRecordName(r.name, r.version) { name ->
+                start(Target(newName = name, smk37 = Smk37Package("${r.name} ${r.version}", r.name, bytes)))
+            }
+        }
+    }
+
+    /** A list's package: the saved copy when it still checks out, else downloaded, checked and saved. */
+    private fun smk37Package(r: Smk37Catalog.Release, pkg: Smk37Catalog.Package): ByteArray {
+        val dir = smk37FirmwareDir()
+        val store = requireNotNull(shelf)
+        dir.findFile(pkg.fileName)?.let { file ->
+            runCatching { store.bytes(file, FirmwarePackage.MAX_SIZE).also { Smk37Catalog.verify(pkg, it) } }
+                .getOrNull()?.let { return it }
+        }
+        val bytes = Smk37Catalog.fetch(pkg.url, FirmwarePackage.MAX_SIZE)
+        Smk37Catalog.verify(pkg, bytes)
+        dir.findFile(pkg.fileName)?.delete()
+        store.put(dir, pkg.fileName, bytes)
+        return bytes
     }
 
     private fun smk37Download(r: Smk37Catalog.Release, pkg: Smk37Catalog.Package) {
         base("busy", "SMK-37 firmware")
-        readPage({
-            val bytes = Smk37Catalog.fetch(pkg.url, FirmwarePackage.MAX_SIZE)
-            Smk37Catalog.verify(pkg, bytes)
-            val dir = smk37FirmwareDir()
-            dir.findFile(pkg.fileName)?.delete()
-            requireNotNull(shelf).put(dir, pkg.fileName, bytes)
-        }, "Downloading ${r.name} ${r.version}…", failed = { failure ->
+        readPage({ smk37Package(r, pkg) }, "Downloading ${r.name} ${r.version}…", failed = { failure ->
             smk37Catalog(pkg.model)
             notice(failure.message ?: "Download failed.")
         }) {
             smk37Catalog(pkg.model)
-            notice("Saved ${pkg.fileName} in smk37/firmware (checked: size, SHA-256, ${pkg.product}).")
+            notice("Saved ${pkg.fileName} for offline use (checked: size, SHA-256, ${pkg.product}).")
         }
     }
 
@@ -1450,8 +1125,11 @@ class Jukebox : Activity() {
         })
         action("choose folder") { chooseFolder() }
         settingsSpace()
-        action("install m-bootloader", ::confirmBootloaderInstall)
-        settingsSpace()
+        // (m-bootloader is the FM-1's: an SMK-37 has its own.)
+        if (profile?.board != "smk37" && recoveryUnit?.board != "smk37") {
+            action("install m-bootloader", ::confirmBootloaderInstall)
+            settingsSpace()
+        }
         action("error log") {
             val report = ErrorLog.latest(this)
             if (report == null) notice("No errors recorded yet.")
@@ -1463,6 +1141,10 @@ class Jukebox : Activity() {
         }
         settingsSpace()
         action("jukebox GitHub") { link(JUKEBOX_GITHUB) }
+        // This build is an independently maintained fork: its problems are reported there, not upstream.
+        body.addView(text("This is jukebox-smk37, an independently maintained fork of jukebox with SMK-37 support. " +
+            "Report problems with it on the fork's GitHub.", 14, grey))
+        action("jukebox-smk37 GitHub") { link("https://github.com/sterfried/jukebox-smk37") }
         settingsSpace()
         body.addView(
             text(
@@ -1530,6 +1212,14 @@ class Jukebox : Activity() {
     private fun link(url: String) {
         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }
+
+    /** The connected device's kind ("fm1" / "smk37"), in instrument or download mode; null when none is. */
+    private val connectedBoard: String?
+        get() = recoveryUnit?.board ?: identity?.let { if (Smk37Models.isSmk37(it)) "smk37" else "fm1" }
+
+    /** The connected SMK-37's model, for its firmware list. */
+    private val connectedSmk37Model: String?
+        get() = recoveryUnit?.smk37Model ?: identity?.takeIf(Smk37Models::isSmk37)?.model
 
     private fun deviceList() {
         profile = null
@@ -1646,18 +1336,18 @@ class Jukebox : Activity() {
     }
 
     private fun profileRows(store: Shelf, info: DeviceDiagnostics?, allProfiles: List<DeviceRow>, host: LinearLayout) {
-        // (SMK-37 profiles have their own list, from download mode)
-        val profiles = allProfiles.filter { it.profile.board == "fm1" }
+        // With a device connected, only profiles of its kind (FM-1 or SMK-37); with none, all of them.
+        val board = connectedBoard
+        val profiles = allProfiles.filter { board == null || it.profile.board == board }
         val matches = if (info == null) emptyList() else profiles.filter { it.uid == requireNotNull(info.uid) }
         check(matches.size <= 1) { "Multiple profiles are paired with this unit." }
         val known = matches.singleOrNull()
-        val chip = info?.let { ChipDetector.classify(it.flashId).name.lowercase() }
         host.addView(button("+ new profile") { newDevice(null) }.apply { isEnabled = known == null })
         profiles.forEach { entry ->
             val p = entry.profile
             val matched = known === entry
             val selectable = info == null || matched ||
-                (known == null && entry.uid == null && (p.chip == "unknown" || p.chip == chip))
+                (known == null && entry.uid == null && (p.chip == "unknown" || store.chipMatches(p, info.flashId)))
             val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
             val label = entry.name + if (matched) "  ·  connected" else ""
             row.addView(button(label) {
@@ -1677,7 +1367,10 @@ class Jukebox : Activity() {
 
     private fun deviceMenu(p: Profile) {
         AlertDialog.Builder(uiContext).setTitle(p.dir.name)
-            .setItems(arrayOf("edit", "device icon", "duplicate", "delete")) { _, option ->
+            .setItems((if (p.board == "smk37") arrayOf("edit", "device icon", "delete")
+                else arrayOf("edit", "device icon", "duplicate", "delete"))) { _, index ->
+            // (SMK-37 profiles can't be duplicated: a record is restored only onto its own unit.)
+            val option = if (p.board == "smk37" && index >= 2) index + 1 else index
             if (option == 0) newDevice(p)
             else if (option == 1) {
                 val store = shelf!!
@@ -1722,7 +1415,11 @@ class Jukebox : Activity() {
                 setText(existing?.dir?.name)
             }
         body.addView(name)
-        body.addView(text("flash chip", 17))
+        // An SMK-37 profile is for the SMK-37 connected (or being edited); its chip is found on the first transfer.
+        val board = if (duplicate) "fm1" else existing?.board ?: connectedBoard ?: "fm1"
+        val smk37 = board == "smk37"
+        if (smk37) body.addView(text("SMK-37${connectedSmk37Model?.let { " · $it" } ?: ""}", 17, grey))
+        else body.addView(text("flash chip", 17))
         val choices = RadioGroup(this)
         for (label in listOf("old", "new")) choices.addView(
             RadioButton(uiContext).apply {
@@ -1735,7 +1432,7 @@ class Jukebox : Activity() {
             if (recoveryUnit != null && existing == null) radio.isEnabled = radio.text == ChipDetector.classify(recoveryUnit!!.info.flashId).name.lowercase()
             if (radio.text == (existing?.chip ?: recoveryUnit?.let { ChipDetector.classify(it.info.flashId).name.lowercase() })) choices.check(radio.id)
         }
-        body.addView(choices)
+        if (!smk37) body.addView(choices)
         body.addView(text("device icon", 17))
         var selectedIcon = existing?.let { art.device(shelf!!, it) } ?: 0
         lateinit var iconPicker: Button
@@ -1758,8 +1455,8 @@ class Jukebox : Activity() {
             else -> "create profile"
         }
         action(label) {
-            val chip =
-                choices.findViewById<RadioButton>(choices.checkedRadioButtonId)?.text?.toString()
+            val chip = if (smk37) existing?.chip ?: recoveryUnit?.let { shelf!!.chipLabel("smk37", it.info.flashId) } ?: "smk37"
+                else choices.findViewById<RadioButton>(choices.checkedRadioButtonId)?.text?.toString()
                     ?: error("Choose old or new.")
             if (duplicate) {
                 copyProfile(requireNotNull(shelf), requireNotNull(existing), validName(name.text.toString()),
@@ -1767,7 +1464,7 @@ class Jukebox : Activity() {
             } else if (existing == null) {
                 val unit = recoveryUnit
                 if (unit != null) check(instrument.recoveryDevice()?.deviceId == unit.attachment) { "Device disconnected." }
-                val created = shelf!!.profile(name.text.toString(), chip, LibraryArt.deviceNames[selectedIcon])
+                val created = shelf!!.profile(name.text.toString(), chip, LibraryArt.deviceNames[selectedIcon], board)
                 if (unit != null) shelf!!.bind(created, unit.info)
                 shelf!!.selectProfile(created)
                 updateCachedProfile(null, DeviceRow(created, created.dir.name ?: "profile", selectedIcon, unit?.info?.uid))
@@ -1800,7 +1497,7 @@ class Jukebox : Activity() {
         val store = shelf!!
         val inspected = recoveryUnit
         if (inspected != null) body.addView(text("recovery mode", 14, grey))
-        action("+ new record") { catalog(null) }
+        action("+ new record") { if (p.board == "smk37") smk37Catalog(connectedSmk37Model) else catalog(null) }
         val scroll = body.parent as ScrollView
         val cards = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(cards)
@@ -1988,8 +1685,12 @@ class Jukebox : Activity() {
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(t))
 
     private fun menu(r: Record, current: Boolean) {
-        val opts = mutableListOf("rename", "duplicate", "copy to device", "backup history")
-        if (current) opts += "update firmware"
+        val smk37 = profile?.board == "smk37"
+        // An SMK-37 record is restored onto its own unit only, and its firmware comes from the SMK-37 lists.
+        val opts = mutableListOf("rename", "duplicate")
+        if (!smk37) opts += "copy to device"
+        opts += "backup history"
+        if (current && !smk37) opts += "update firmware"
         opts += "record art"
         opts += "delete record"
         AlertDialog.Builder(uiContext)
@@ -2033,7 +1734,7 @@ class Jukebox : Activity() {
                             AlertDialog.Builder(uiContext)
                                 .setTitle("Delete “${r.dir.name}”?")
                                 .setMessage(
-                                    "This deletes the record and all its backups from your phone. It leaves the firmware on your FM-1 and your offline firmware installers untouched."
+                                    "This deletes the record and all its backups from your phone. It leaves the firmware on your ${profile?.deviceName ?: "device"} and your offline firmware installers untouched."
                                 )
                                 .setNegativeButton("cancel", null)
                                 .setPositiveButton("delete") { _, _ ->
@@ -2717,7 +2418,7 @@ class Jukebox : Activity() {
         val attached = if (recovery != null) instrument.recoveryDevice()?.deviceId == recovery.attachment
             else unit != null && id != null && instrument.single()?.endpoint == unit.endpoint
         if (!attached) {
-            val failure = IllegalStateException("FM-1 disconnected. Reconnect and choose a profile.")
+            val failure = IllegalStateException("${p.deviceName} disconnected. Reconnect and choose a profile.")
             ErrorLog.record(this, "USB", "starting ${action.title}", failure)
             throw failure
         }
@@ -2760,9 +2461,7 @@ class Jukebox : Activity() {
                 "catalog", "versions", "previousVersions", "fileImport" -> pageBack?.invoke()
                 "records" -> deviceList()
                 "newdevice" -> pageBack?.invoke()
-                "smk37" -> smk37Done()
-                "smk37Catalog", "smk37Install", "smk37Restore", "smk37Records" -> pageBack?.invoke()
-                "smk37Writing" -> notice("Writing to the SMK-37: keep it connected until it says done.")
+                "smk37Catalog" -> pageBack?.invoke()
                 "settings" ->
                     if (port == null && recoveryUnit == null) waiting()
                     else if (profile != null) records() else deviceList()

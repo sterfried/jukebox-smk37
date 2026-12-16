@@ -55,11 +55,11 @@ jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved f
 
 ## SMK-37
 
-An SMK-37 (Pro, Elite or MKE-P37) is read in download mode (with m-bootloader: hold SEQ REC while switching it on). jukebox knows it is an SMK-37 by its calibration record at `0xC1224`, m-bootloader's calibration copy at `0xFF000`, an SMK-37 m-bootloader, its own flash part `EB 60 14`, or SMK-37 firmware. The flash part alone never decides: SMK-37s also use the FM-1's parts. Each read is done twice and saved as `smk37/smk37-<time>-<sha>.bin` with a `.txt` report.
-
-SMK-37 profiles live in `records/` like the FM-1's, with `"board": "smk37"` in `device.json`. They're listed from download mode only. A record's saves are whole flash images.
-
-A write plan never changes the boot head (`0x0000-0x4000`), BTIF and USRTRIM (`0xC0000-0xC2000`), USR (`0xF4000-0xFE000`) or the last sectors (`0xFE000-0x100000`). An install writes the app area (`0x4000-0x9D000`) from a package for the keyboard's model and keeps settings and presets: stock firmware erases calibration when it finds the presets area blank. A restore writes everything else from that same unit's own save. Before writing, jukebox checks that the flash still matches what it read. It reads back every sector, then the whole chip.
+- An SMK-37 (Pro, Elite or MKE-P37) works like an FM-1: connect it, select its profile or tap **+ new profile**, and use its records. There's no chip to choose: jukebox checks it on the first transfer and pairs the profile with the keyboard.
+- **+ new record** lists SMK-37 firmware for the keyboard's model from mutant.cloud and genkigenki. Pick one, tap **create record**, and name it. The current setup is saved first, then the firmware is installed. Settings and presets carry over.
+- If the SMK-37 doesn't enter download mode by itself, switch it off, then on while holding **SEQ REC** (needs m-bootloader), and tap **proceed**.
+- jukebox knows an SMK-37 by its calibration record at `0xC1224`, m-bootloader's calibration copy at `0xFF000`, an SMK-37 m-bootloader, its own flash part `EB 60 14`, or SMK-37 firmware. The flash part alone never decides: SMK-37s also use the FM-1's parts.
+- A write never changes the boot head (`0x0000-0x4000`), BTIF and USRTRIM (`0xC0000-0xC2000`), USR (`0xF4000-0xFE000`) or the last sectors (`0xFE000-0x100000`). An install writes the app area (`0x4000-0x9D000`) from a package for the keyboard's model. A restore writes everything else from that same unit's own save, so SMK-37 records can't be copied to another device. Before writing, jukebox checks that the flash still matches what it read, then reads back every sector and the whole chip.
 
 ## Technical notes
 

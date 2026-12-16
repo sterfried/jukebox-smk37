@@ -161,7 +161,6 @@ class AndroidMidi(private val manager: MidiManager?, private val main: Handler) 
     ): Pair<Int, Int> {
         require(inputs.size in 1..8 && outputs.size in 1..8) { "Unsupported number of MIDI ports" }
         val routes = mutableSetOf<Pair<Int, Int>>()
-        val smk37 = java.util.concurrent.atomic.AtomicReference<FirmwareIdentity?>()
         for (input in inputs) {
             val seen = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
             val opened = mutableListOf<MidiOutputPort>()
@@ -171,8 +170,8 @@ class AndroidMidi(private val manager: MidiManager?, private val main: Handler) 
                     opened += port
                     val packets = SysExAssembler {
                         val id = Protocol.identity(it)
-                        if (id?.baseModel == "FM-1") seen.add(out.portNumber)
-                        else if (id != null && Smk37Models.isSmk37(id)) smk37.set(id)
+                        // An SMK-37 answers like an FM-1 (same chip and protocol).
+                        if (id != null && (id.baseModel == "FM-1" || Smk37Models.isSmk37(id))) seen.add(out.portNumber)
                     }
                     port.connect(
                         object : MidiReceiver() {
@@ -195,9 +194,7 @@ class AndroidMidi(private val manager: MidiManager?, private val main: Handler) 
             }
             seen.minOrNull()?.let { routes += input.portNumber to it }
         }
-        return routes.singleOrNull() ?: smk37.get()?.let {
-            error("This is an SMK-37 ($it). For now jukebox reads SMK-37s in download mode only.")
-        } ?: error("Could not identify one FM-1 command port.")
+        return routes.singleOrNull() ?: error("Could not identify one FM-1 or SMK-37 command port.")
     }
 
     private inner class Link(

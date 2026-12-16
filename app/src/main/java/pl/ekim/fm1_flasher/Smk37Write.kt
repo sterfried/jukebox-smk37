@@ -134,7 +134,8 @@ object Smk37RestorePlan {
 
 /** Applies an [Smk37WritePlan] over its own USB session, as DeviceToolsWriter does for the FM-1. */
 internal object Smk37Writer {
-    fun apply(flash: UsbBootConnection, before: ByteArray, plan: Smk37WritePlan, report: (Int) -> Unit = {}): ByteArray {
+    fun apply(flash: UsbBootConnection, before: ByteArray, plan: Smk37WritePlan, report: (Int) -> Unit = {},
+              beforeFinalRead: () -> Unit = {}): ByteArray {
         val info = requireNotNull(flash.diagnostics)
         require(info == plan.diagnostics) { "The connected SMK-37 does not match the write plan." }
         require(platformSha256(before) == plan.beforeHash) { "The dump does not match the write plan." }
@@ -155,6 +156,7 @@ internal object Smk37Writer {
         } finally {
             flash.authorizeSmk37(null)
         }
+        beforeFinalRead()
         val after = Recovery.readAll(flash) {}
         check(after.contentEquals(target)) { "Full flash verification failed" }
         return after

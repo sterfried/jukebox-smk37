@@ -15,7 +15,15 @@ data class Target(
     val newName: String = "",
     val update: Boolean = false,
     val imported: ImportedImage? = null,
+    /** An SMK-37 package for a new record (from the SMK-37 firmware lists), in place of [release]. */
+    val smk37: Smk37Package? = null,
 )
+
+/** An SMK-37 firmware package, checked against its list's SHA-256 when it was saved. */
+data class Smk37Package(val title: String, val family: String, val bytes: ByteArray)
+
+/** "FM-1" or "SMK-37": the profile's kind of device, for messages. */
+internal val Profile.deviceName get() = if (board == "smk37") "SMK-37" else "FM-1"
 
 class Instrument(private val ctx: Context) {
     fun recoveryDevice() = bootDevices().singleOrNull()?.takeIf { midi.devices().isEmpty() }
@@ -51,14 +59,15 @@ class Instrument(private val ctx: Context) {
     fun identify(link: MidiConnection): FirmwareIdentity {
         repeat(3) {
             val standard = query(link, Protocol.identityQuery, 1200, Protocol::identity) ?: return@repeat
-            require(standard.model == "FM-1") { "Connect an FM-1 running in instrument mode." }
+            if (Smk37Models.isSmk37(standard) && !standard.isLoader) return standard
+            require(standard.model == "FM-1") { "Connect an FM-1 or SMK-37 running in instrument mode." }
             if (standard.version.length != 3) return standard
             val extended = query(link, Protocol.frame(0x11, byteArrayOf(1)), 450, Protocol::identity)
             return extended?.takeIf {
                 it.model == standard.model && it.version.startsWith(standard.version)
             } ?: standard
         }
-        error("The connected MIDI device did not identify as an FM-1.")
+        error("The connected MIDI device did not identify as an FM-1 or SMK-37.")
     }
 
     fun single() = midi.devices().singleOrNull()
@@ -74,6 +83,8 @@ class Instrument(private val ctx: Context) {
     ): Pair<UsbBootConnection, String?> {
         val prompt = Transfer.recovery
         val name = profile.dir.name.orEmpty()
+        val device = profile.deviceName
+        val smk37 = profile.board == "smk37"
         var label: String? = null
         var sent = false
         var requestedReboot = false
@@ -82,9 +93,12 @@ class Instrument(private val ctx: Context) {
             if (single()?.endpoint == port.endpoint) midi.open(port).use { link ->
                 val current = identify(link)
                 if (current != identity) { changed = true; return@use }
-                report("reading firmware label")
-                label = backupLabel(link, identity, port.usb.vendorId, port.usb.productId)
-                report("waiting for the FM-1 to enter download mode…")
+                // (The editor label queries are the FM-1's.)
+                if (!smk37) {
+                    report("reading firmware label")
+                    label = backupLabel(link, identity, port.usb.vendorId, port.usb.productId)
+                }
+                report("waiting for the $device to enter download mode…")
                 requestedReboot = true
                 link.send(Protocol.hex("F0 22 24 35 7D F7"))
                 sent = true
@@ -102,13 +116,14 @@ class Instrument(private val ctx: Context) {
         while (true) {
             prompt.checkCancelled()
             val device = recovered ?: run {
-                report("waiting for the FM-1 to enter download mode…")
+                report("waiting for the $device to enter download mode…")
                 prompt.awaitManual(
                     { recoveryDevice()?.takeUnless { it.deviceId == rejected } },
                 ) { missing ->
-                    reason + (if (missing) "Still waiting for the FM-1 in download mode.\n\n" else "") +
-                        "The FM-1 didn’t enter download mode automatically. If m-bootloader is installed, " +
-                        "turn the FM-1 off, then turn it back on while holding REC. Tap proceed when it’s ready."
+                    reason + (if (missing) "Still waiting for the $device in download mode.\n\n" else "") +
+                        "The $device didn’t enter download mode automatically. If m-bootloader is installed, " +
+                        "turn the $device off, then turn it back on while holding ${if (smk37) "SEQ REC" else "REC"}. " +
+                        "Tap proceed when it’s ready."
                 }
             }
             recovered = null
@@ -127,7 +142,7 @@ class Instrument(private val ctx: Context) {
                     continue
                 }
                 if (expected == null) {
-                    check(ChipDetector.classify(info.flashId).name.lowercase() == profile.chip) { "The chip differs from the selected profile." }
+                    check(shelf.chipMatches(profile, info.flashId)) { "The chip differs from the selected profile." }
                     prompt.phase = RecoveryPhase.PAIR
                     report("Pair this unpaired unit (${info.uid}) with $name and continue?")
                     while (!prompt.paired) {
@@ -529,7 +544,9 @@ class RecoveryWait {
 }
 
 // Browsing owns the verified USB session until a transfer claims it once.
-class RecoveryUnit(connection: UsbBootConnection, val imageHash: String) : java.io.Closeable {
+/** [board]: "fm1" or "smk37", from the flash read; [smk37Model]: an SMK-37's model, from its firmware. */
+class RecoveryUnit(connection: UsbBootConnection, val imageHash: String, val board: String = "fm1",
+                   val smk37Model: String? = null) : java.io.Closeable {
     val attachment = requireNotNull(connection.attachmentId)
     val info = requireNotNull(connection.diagnostics)
     private val idle = java.util.concurrent.atomic.AtomicReference<UsbBootConnection?>(connection)
@@ -664,7 +681,7 @@ class TransferService : Service() {
             Notification.Builder(this, "transfer")
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle("jukebox")
-                .setContentText("Switching records. Keep the FM-1 connected.")
+                .setContentText("Switching records. Keep the device connected.")
                 .setContentIntent(ui)
                 .setOngoing(true)
                 .build(),
@@ -704,7 +721,7 @@ fun switchRecord(
         Transfer.addStep(TransferStep.VERIFY, TransferStep.BANK)
     if (shrubPresets != null) Transfer.addStep(TransferStep.VERIFY, TransferStep.PRESETS)
     val saved = target.save?.let(shelf::readSave)
-    val input = pkg ?: target.imported?.bytes ?: requireNotNull(saved)
+    val input = pkg ?: target.smk37?.bytes ?: target.imported?.bytes ?: requireNotNull(saved)
     if (target.record == null)
         require(profile.dir.findFile(validName(target.newName)) == null) {
             "Record name already exists."
@@ -825,16 +842,24 @@ private fun readVerifiedFlash(
     val info = requireNotNull(flash.diagnostics)
     require(info.chipKey == 0x980F && info.capacity == FlashLayout.SIZE)
     val bound = shelf.boundUid(profile)
-    check(bound == null || bound == info.uid) { "This FM-1 belongs to another profile." }
-    checkNotNull(info.uid) { "The FM-1 did not report a physical unit ID." }
+    check(bound == null || bound == info.uid) { "This ${profile.deviceName} belongs to another profile." }
+    checkNotNull(info.uid) { "The ${profile.deviceName} did not report a physical unit ID." }
     report("reading current record")
     val before = Recovery.readAll(flash) { report("reading current record · $it%") }
     report("checking backup")
     check(Recovery.readAll(flash) { report("checking backup · $it%") }.contentEquals(before)) {
         "The two backup reads differ."
     }
-    if (identity == null) require(FlashLayout.analyze(before, info.chipKey).fm1Evidence) {
-        "Recovery flash does not identify a supported FM-1."
+    // SMK-37 firmware only on an SMK-37 profile, FM-1 firmware only on an FM-1 one: the flash read decides.
+    val board = Board.ofDevice(before, info.flashId)
+    if (profile.board == "smk37") {
+        check(board == Board.SMK37) { "This is not an SMK-37. Choose its own profile." }
+        require(Smk37Layout.analyze(before, info.chipKey).bootValid) { "The SMK-37's boot area does not verify." }
+    } else {
+        check(board != Board.SMK37) { "This is an SMK-37. Choose an SMK-37 profile." }
+        if (identity == null) require(FlashLayout.analyze(before, info.chipKey).fm1Evidence) {
+            "Recovery flash does not identify a supported FM-1."
+        }
     }
     return info to before
 }
@@ -980,9 +1005,13 @@ private fun saveCurrentRecord(
     info: DeviceDiagnostics, liveLabel: String?, destination: BackupDestination,
 ): Record {
     val record = destination.record ?: shelf.create(profile, destination.newName)
-    shelf.save(record, image, info, current.title, current.product, current.family, liveLabel)
+    shelf.save(record, image, info, current.title, current.product, current.family, liveLabel, saveModel(profile, image))
     return record
 }
+
+/** The sidecar's "model": the FM-1's, or an SMK-37's own (from its firmware). */
+internal fun saveModel(profile: Profile, image: ByteArray) =
+    if (profile.board == "smk37") Smk37.identity(image)?.substringBeforeLast('_') ?: "SMK-37" else "FM-1"
 
 private fun rememberActive(
     shelf: Shelf, profile: Profile, info: DeviceDiagnostics, record: Record,
@@ -1127,7 +1156,8 @@ internal fun switchConnected(
     report: (String) -> Unit,
 ): String {
     val prefs = shelf.ctx.getSharedPreferences("sessions", 0)
-    val isPackage = target.release != null
+    val smk37 = profile.board == "smk37"
+    val isPackage = target.release != null || target.smk37 != null
     var writing = false
     var verified = false
     var installingBootloader = false
@@ -1135,6 +1165,10 @@ internal fun switchConnected(
         if (target.imported != null) require(
             target.record == null && target.save == null && !isPackage && !target.update && target.newName.isNotBlank()
         )
+        // An SMK-37 takes its own records' saves and SMK-37 packages; an FM-1 never takes an SMK-37 package.
+        if (smk37) require(target.release == null && target.imported == null && !target.update) {
+            "An SMK-37 only takes SMK-37 firmware and its own records."
+        } else require(target.smk37 == null) { "SMK-37 firmware only goes on an SMK-37." }
         stage(TransferStep.BACKUP)
         val (info, before) = readVerifiedFlash(shelf, profile, identity, flash, report)
         val uid = requireNotNull(info.uid)
@@ -1184,7 +1218,10 @@ internal fun switchConnected(
             }
         } else null
         val firmwareBefore = bootPlan?.targetImage() ?: before
-        val plan =
+        // The SMK-37's own plan: an install writes the app area only; a restore needs this unit's own save.
+        val smk37Plan = if (!smk37) null else if (target.smk37 != null) Smk37WritePlan.install(before, info, input)
+            else Smk37WritePlan.restore(before, info, input, savedInfo, target.record?.dir?.name ?: "a backup")
+        val plan = if (smk37) null else
             FlashWritePlan.create(
                 if (target.update) FlashOperation.UPDATE
                 else if (isPackage) FlashOperation.FRESH
@@ -1196,7 +1233,7 @@ internal fun switchConnected(
                 savedInfo,
                 externalResource,
             )
-        if (target.update) {
+        if (target.update && plan != null) {
             val region =
                 FlashLayout.analyze(before, info.chipKey).regions.single {
                     it.name == "tools_region_firmware"
@@ -1225,10 +1262,11 @@ internal fun switchConnected(
                 check(it.diagnostics == info) { "The FM-1 hardware identity changed after restart." }
             }
         } else flash
-        val title = target.release?.title ?: target.imported?.title ?: target.save!!.label
-        val newFamily = target.release?.name ?: target.imported?.family ?: metadata!!.optString("family")
+        val title = target.release?.title ?: target.smk37?.title ?: target.imported?.title ?: target.save!!.label
+        val newFamily = target.release?.name ?: target.smk37?.family ?: target.imported?.family ?: metadata!!.optString("family")
         val product =
             target.release?.product?.ifBlank { FirmwarePackage.productPrefix(input) }
+                ?: target.smk37?.let { FirmwarePackage.inspectAnyBoard(input).identity.toString() }
                 ?: target.imported?.product ?: metadata!!.optString("product", metadata.optString("firmware"))
         check(prefs.edit().putString("$uid.pending", target.record?.id.orEmpty()).commit())
         if (bootPlan == null) milestone(TransferMilestone.BackupVerified(backup))
@@ -1236,25 +1274,34 @@ internal fun switchConnected(
         stage(TransferStep.WRITE)
         report(STARTING_WRITE)
         writing = true
-        firmwareFlash.authorize(plan)
-        DeviceToolsWriter.apply(
-            firmwareFlash,
-            info,
-            firmwareBefore,
-            plan,
-            { report("loading and verifying · $it%") },
-            beforeFinalRead = {
-                if (finishPackage == null) stage(TransferStep.VERIFY)
+        val readback = if (smk37Plan != null) {
+            val connection = firmwareFlash as? UsbBootConnection ?: error("The SMK-37 is written over its USB connection only.")
+            Smk37Writer.apply(connection, before, smk37Plan, { report("loading and verifying · $it%") }) {
+                stage(TransferStep.VERIFY)
                 report("verifying the full flash")
-            },
-        )
-        val readback = if (finishPackage == null) plan.targetImage()
-            else finishPackage(firmwareFlash, plan.targetImage(), info)
+            }
+        } else {
+            val fm1Plan = requireNotNull(plan)
+            firmwareFlash.authorize(fm1Plan)
+            DeviceToolsWriter.apply(
+                firmwareFlash,
+                info,
+                firmwareBefore,
+                fm1Plan,
+                { report("loading and verifying · $it%") },
+                beforeFinalRead = {
+                    if (finishPackage == null) stage(TransferStep.VERIFY)
+                    report("verifying the full flash")
+                },
+            )
+            if (finishPackage == null) fm1Plan.targetImage()
+            else finishPackage(firmwareFlash, fm1Plan.targetImage(), info)
+        }
         verified = true
         val dest = target.record ?: shelf.create(profile, target.newName)
         milestone(TransferMilestone.FlashVerified(product, usedMidi = finishPackage != null))
         report(FLASH_VERIFIED)
-        if (isPackage || importing) shelf.save(dest, readback, info, title, product, newFamily)
+        if (isPackage || importing) shelf.save(dest, readback, info, title, product, newFamily, model = saveModel(profile, readback))
         check(
             prefs
                 .edit()
